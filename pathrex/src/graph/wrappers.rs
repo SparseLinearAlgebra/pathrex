@@ -10,7 +10,7 @@ use std::fs::File;
 use std::os::fd::IntoRawFd;
 use std::path::Path;
 use std::sync::{
-    Once,
+    Mutex, Once,
     atomic::{AtomicU8, Ordering},
 };
 
@@ -89,27 +89,48 @@ pub(crate) fn compute_outer_inner(num_tasks: usize) -> (i32, i32) {
 
 /// RAII guard that temporarily sets LAGraph's `(outer, inner)` thread counts.
 ///
-/// On entry calls `LAGraph_SetNumThreads(outer, inner)`. On drop restores
-/// `(1, available_parallelism())` so subsequent callers
-/// keep full GraphBLAS parallelism.
+/// LAGraph settings are process-wide. The latest active scope owns them.
+/// Loaders may finish out of order, so only unwind completed stack entries.
 pub(crate) struct ThreadScope {
-    _private: (),
+    index: usize,
 }
+
+struct ThreadFrame {
+    previous: (i32, i32),
+    active: bool,
+}
+
+static THREAD_SCOPES: Mutex<Vec<ThreadFrame>> = Mutex::new(Vec::new());
 
 impl ThreadScope {
     pub(crate) fn enter(outer: i32, inner: i32) -> Result<Self, GraphError> {
         ensure_grb_init()?;
-        unsafe { la_ok!(LAGraph_SetNumThreads(outer, inner))? };
-        Ok(Self { _private: () })
+        let mut stack = THREAD_SCOPES.lock().unwrap();
+        let mut previous = (0, 0);
+        unsafe {
+            la_ok!(LAGraph_GetNumThreads(&mut previous.0, &mut previous.1))?;
+            la_ok!(LAGraph_SetNumThreads(outer, inner))?;
+        }
+        let index = stack.len();
+        stack.push(ThreadFrame {
+            previous,
+            active: true,
+        });
+        Ok(Self { index })
     }
 }
 
 impl Drop for ThreadScope {
     fn drop(&mut self) {
-        let cores = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1) as i32;
-        if let Err(e) = unsafe { la_ok!(LAGraph_SetNumThreads(1, cores)) } {
+        let mut stack = THREAD_SCOPES.lock().unwrap();
+        stack[self.index].active = false;
+        let mut restore = None;
+        while stack.last().is_some_and(|frame| !frame.active) {
+            restore = stack.pop().map(|frame| frame.previous);
+        }
+        if let Some((outer, inner)) = restore
+            && let Err(e) = unsafe { la_ok!(LAGraph_SetNumThreads(outer, inner)) }
+        {
             eprintln!("ThreadScope: failed to restore thread counts: {e}");
         }
     }
