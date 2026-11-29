@@ -111,7 +111,17 @@ pub fn materialize_with_storage<G: GraphDecomposition>(
         mat: null_mut(),
         res_mat: null_mut(),
     };
-    let mut plans = vec![null_plan; expr.len()];
+    // Every intermediate denotes core ∪ (I if nullable). Allocate the possible
+    // materialization node up front: children are pointers into this vector.
+    let mut plans = vec![null_plan; expr.len() + 1];
+    let base = plans.as_mut_ptr();
+    let binary = |op, l: Id, r: Id| RPQMatrixPlan {
+        op,
+        lhs: unsafe { base.add(usize::from(l)) },
+        rhs: unsafe { base.add(usize::from(r)) },
+        ..null_plan
+    };
+    let mut nullable = vec![false; expr.len()];
     let mut owned_matrices: Vec<GrB_Matrix> = Vec::new();
     let n = graph.num_nodes() as GrB_Index;
 
@@ -154,56 +164,64 @@ pub fn materialize_with_storage<G: GraphDecomposition>(
                 }
             }
 
-            RpqPlan::Seq([l, r]) => RPQMatrixPlan {
-                op: RPQMatrixOp::RPQ_MATRIX_OP_CONCAT,
-                lhs: unsafe { plans.as_mut_ptr().add(usize::from(*l)) },
-                rhs: unsafe { plans.as_mut_ptr().add(usize::from(*r)) },
-                mat: null_mut(),
-                res_mat: null_mut(),
-            },
-
-            RpqPlan::Alt([l, r]) => RPQMatrixPlan {
-                op: RPQMatrixOp::RPQ_MATRIX_OP_LOR,
-                lhs: unsafe { plans.as_mut_ptr().add(usize::from(*l)) },
-                rhs: unsafe { plans.as_mut_ptr().add(usize::from(*r)) },
-                mat: null_mut(),
-                res_mat: null_mut(),
-            },
-
-            RpqPlan::Star([i]) => RPQMatrixPlan {
-                op: RPQMatrixOp::RPQ_MATRIX_OP_KLEENE,
-                lhs: null_mut(),
-                rhs: unsafe { plans.as_mut_ptr().add(usize::from(*i)) },
-                mat: null_mut(),
-                res_mat: null_mut(),
-            },
-
-            RpqPlan::Plus([i]) => RPQMatrixPlan {
-                op: RPQMatrixOp::RPQ_MATRIX_OP_KLEENE_PLUS,
-                lhs: null_mut(),
-                rhs: unsafe { plans.as_mut_ptr().add(usize::from(*i)) },
-                mat: null_mut(),
-                res_mat: null_mut(),
-            },
-
-            RpqPlan::LStar([l, r]) => RPQMatrixPlan {
-                op: RPQMatrixOp::RPQ_MATRIX_OP_KLEENE_L,
-                lhs: unsafe { plans.as_mut_ptr().add(usize::from(*l)) },
-                rhs: unsafe { plans.as_mut_ptr().add(usize::from(*r)) },
-                mat: null_mut(),
-                res_mat: null_mut(),
-            },
-
-            RpqPlan::RStar([l, r]) => RPQMatrixPlan {
-                op: RPQMatrixOp::RPQ_MATRIX_OP_KLEENE_R,
-                lhs: unsafe { plans.as_mut_ptr().add(usize::from(*l)) },
-                rhs: unsafe { plans.as_mut_ptr().add(usize::from(*r)) },
-                mat: null_mut(),
-                res_mat: null_mut(),
-            },
+            RpqPlan::Star([child]) | RpqPlan::Plus([child]) => {
+                let child = usize::from(*child);
+                nullable[id] = matches!(node, RpqPlan::Star(_)) || nullable[child];
+                RPQMatrixPlan {
+                    op: RPQMatrixOp::RPQ_MATRIX_OP_KLEENE_PLUS,
+                    rhs: unsafe { base.add(child) },
+                    ..null_plan
+                }
+            }
+            RpqPlan::Seq([l, r]) => {
+                use RPQMatrixOp::*;
+                let (left_id, right_id) = (nullable[usize::from(*l)], nullable[usize::from(*r)]);
+                nullable[id] = left_id && right_id;
+                let op = match (left_id, right_id) {
+                    (true, true) => RPQ_MATRIX_OP_CONCAT_BOTH_ID,
+                    (true, false) => RPQ_MATRIX_OP_CONCAT_LEFT_ID,
+                    (false, true) => RPQ_MATRIX_OP_CONCAT_RIGHT_ID,
+                    (false, false) => RPQ_MATRIX_OP_CONCAT,
+                };
+                binary(op, *l, *r)
+            }
+            RpqPlan::Alt([l, r]) => {
+                nullable[id] = nullable[usize::from(*l)] || nullable[usize::from(*r)];
+                binary(RPQMatrixOp::RPQ_MATRIX_OP_LOR, *l, *r)
+            }
+            // Empty steps in the repeated body do not change a closure.
+            // Only the seed contributes an implicit full I to the result.
+            RpqPlan::LStar([l, r]) => {
+                nullable[id] = nullable[usize::from(*r)];
+                let op = if nullable[id] {
+                    RPQMatrixOp::RPQ_MATRIX_OP_KLEENE_L_SEED_ID
+                } else {
+                    RPQMatrixOp::RPQ_MATRIX_OP_KLEENE_L
+                };
+                binary(op, *l, *r)
+            }
+            RpqPlan::RStar([l, r]) => {
+                nullable[id] = nullable[usize::from(*l)];
+                let op = if nullable[id] {
+                    RPQMatrixOp::RPQ_MATRIX_OP_KLEENE_R_SEED_ID
+                } else {
+                    RPQMatrixOp::RPQ_MATRIX_OP_KLEENE_R
+                };
+                binary(op, *l, *r)
+            }
         };
     }
 
+    let root = expr.len() - 1;
+    if nullable[root] {
+        plans[root + 1] = RPQMatrixPlan {
+            op: RPQMatrixOp::RPQ_MATRIX_OP_ADD_ID,
+            rhs: unsafe { base.add(root) },
+            ..null_plan
+        };
+    } else {
+        plans.pop();
+    }
     Ok((plans, owned_matrices))
 }
 
@@ -229,6 +247,80 @@ mod tests {
         assert_eq!(plans[1].op, RPQMatrixOp::RPQ_MATRIX_OP_KLEENE_PLUS);
         assert!(plans[1].lhs.is_null());
         assert_eq!(plans[1].rhs.cast_const(), plans.as_ptr());
+    }
+
+    #[test]
+    fn deferred_identity_preserves_pairs_for_plain_and_fused_products() {
+        use super::super::result::PreparedRpqMatrix;
+        use crate::eval::PreparedEvaluator;
+
+        // A has a cycle, B a loop. Vertex w is isolated for both labels.
+        let graph = build_graph(&[
+            ("u", "v", "a"),
+            ("v", "u", "a"),
+            ("v", "z", "b"),
+            ("z", "z", "b"),
+            ("w", "w", "unused"),
+        ]);
+        for storage in [MatrixStorage::Csr, MatrixStorage::Csc] {
+            for product in ["plain", "left", "right"] {
+                for bound in [false, true] {
+                    let mut expr = RecExpr::default();
+                    let a = expr.add(RpqPlan::Label(label_meta("a", &graph).unwrap()));
+                    let b = expr.add(RpqPlan::Label(label_meta("b", &graph).unwrap()));
+                    let a_star = expr.add(RpqPlan::Star([a]));
+                    let b_star = expr.add(RpqPlan::Star([b]));
+                    let root = expr.add(match product {
+                        "left" => RpqPlan::LStar([a, b_star]),
+                        "right" => RpqPlan::RStar([a_star, b]),
+                        _ => RpqPlan::Seq([a_star, b_star]),
+                    });
+                    if bound {
+                        let z = expr.add(RpqPlan::NamedVertex("z".into()));
+                        expr.add(RpqPlan::Seq([root, z]));
+                    }
+                    let (plans, owned_matrices) =
+                        materialize_with_storage(&expr, &graph, storage).unwrap();
+                    let added = plans
+                        .iter()
+                        .filter(|p| p.op == RPQMatrixOp::RPQ_MATRIX_OP_ADD_ID)
+                        .count();
+                    assert_eq!(added, usize::from(!bound));
+                    let mut prepared = PreparedRpqMatrix {
+                        plans,
+                        owned_matrices,
+                        storage,
+                    };
+                    for _ in 0..2 {
+                        let result = prepared.execute().unwrap();
+                        for x in ["u", "v", "z", "w"] {
+                            for y in ["u", "v", "z", "w"] {
+                                let expected = (x == y || (matches!(x, "u" | "v") && y != "w"))
+                                    && (!bound || y == "z");
+                                let mut present = false;
+                                let info = unsafe {
+                                    GrB_Matrix_extractElement_BOOL(
+                                        &mut present,
+                                        result.matrix.inner,
+                                        graph.get_node_id(x).unwrap() as GrB_Index,
+                                        graph.get_node_id(y).unwrap() as GrB_Index,
+                                    )
+                                };
+                                assert!(matches!(
+                                    info,
+                                    GrB_Info::GrB_SUCCESS | GrB_Info::GrB_NO_VALUE
+                                ));
+                                assert_eq!(
+                                    present && info == GrB_Info::GrB_SUCCESS,
+                                    expected,
+                                    "{product} bound={bound} ({x},{y})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

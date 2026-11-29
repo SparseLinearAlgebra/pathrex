@@ -98,6 +98,11 @@ checked-in bindings without regenerating them.
   - `rpqmatrix` —  runs `LAGraph_RPQMatrix`.
 - **Native RPQMatrix closures**: `A*` is reflexive transitive closure; `A+` is
   non-reflexive transitive closure, retaining pairs reachable through cycles.
+  The evaluator carries empty paths as an implicit identity alongside the
+  computed relation. Products include the contributions from either identity
+  operand; a full diagonal is added once if the output requires it. For example,
+  `A* B*` computes the positive components and adds the diagonal at the root,
+  while `A* D` with a vertex selector retains `D` directly.
 - **Multiple input formats**: MatrixMarket directories, CSV edge lists, and
   RDF (Turtle / N-Triples).
 - **SPARQL frontend**: parses `SELECT` queries with a single triple/property-path

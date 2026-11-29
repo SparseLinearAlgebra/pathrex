@@ -53,15 +53,19 @@ impl PreparedEvaluator for PreparedRpqMatrix {
         let root_ptr = unsafe { self.plans.as_mut_ptr().add(self.plans.len() - 1) };
 
         let mut nnz: GrB_Index = 0;
-        unsafe { la_ok!(LAGraph_RPQMatrix(&mut nnz, root_ptr))? };
-
-        let mut matrix_inner: GrB_Matrix = null_mut();
-        unsafe { grb_ok!(GrB_Matrix_dup(&mut matrix_inner, (*root_ptr).res_mat))? };
-        let matrix = GraphblasMatrix {
-            inner: matrix_inner,
+        let result = unsafe {
+            la_ok!(LAGraph_RPQMatrix(&mut nnz, root_ptr)).and_then(|()| {
+                let mut matrix_inner = null_mut();
+                grb_ok!(GrB_Matrix_dup(&mut matrix_inner, (*root_ptr).res_mat))?;
+                Ok(GraphblasMatrix {
+                    inner: matrix_inner,
+                })
+            })
         };
-
-        unsafe { grb_ok!(LAGraph_DestroyRpqMatrixPlan(root_ptr))? };
+        // Clear partial core matrices as well, so a failed solve can be retried.
+        let cleanup = unsafe { grb_ok!(LAGraph_DestroyRpqMatrixPlan(root_ptr)) };
+        let matrix = result?;
+        cleanup?;
 
         Ok(RpqMatrixResult {
             nnz: nnz as u64,
