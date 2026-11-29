@@ -50,6 +50,13 @@ pub(super) fn make_rules() -> Vec<egg::Rewrite<RpqPlan, ()>> {
             "(* (/ (* ?a) (* ?b)))" => "(* (| ?a ?b))"),
         rewrite!("collapse-starred-sequence-plus";
             "(+ (/ (* ?a) (* ?b)))" => "(* (| ?a ?b))"),
+        rewrite!("block-plus"; "(+ (/ ?a (* ?b)))" => "(/ ?a (* (| ?a ?b)))"),
+        // The seed is also reachable after zero blocks.
+        rewrite!("block-star-seed"; "(/ (* (/ ?a (* ?b))) ?d)" =>
+            "(| ?d (/ ?a (/ (* (| ?a ?b)) ?d)))"),
+        rewrite!("star-idempotent"; "(/ (* ?a) (* ?a))" => "(* ?a)"),
+        rewrite!("sequence-to-plus"; "(/ ?a (* ?a))" => "(+ ?a)"),
+        rewrite!("sequence-to-plus-reversed"; "(/ (* ?a) ?a)" => "(+ ?a)"),
         rewrite!("assoc-sec-1"; "(/ ?a (/ ?b ?c))" => "(/ (/ ?a ?b) ?c)"),
         rewrite!("assoc-sec-2"; "(/ (/ ?a ?b) ?c)" => "(/ ?a (/ ?b ?c))"),
         rewrite!("assoc-alt"; "(| ?a (| ?b ?c))" => "(| (| ?a ?b) ?c)"),

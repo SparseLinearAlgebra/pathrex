@@ -1,4 +1,4 @@
-use egg::{Extractor, RecExpr, Runner};
+use egg::{EGraph, Extractor, Id, Language, RecExpr, Runner};
 use std::sync::LazyLock;
 
 use super::cost::PangHybridCostFn;
@@ -38,10 +38,22 @@ impl EGraphOptimizer {
     }
 
     fn runner(expr: &RecExpr<RpqPlan>) -> Runner<RpqPlan, ()> {
-        Runner::default()
-            .with_explanations_disabled()
-            .with_expr(expr)
-            .run(&*RULES)
+        let mut runner = Runner::default().with_explanations_disabled();
+        let mut ids = Vec::with_capacity(expr.len());
+        // Fold A | AB* in either order while interning the input bottom-up.
+        // Unioning the two classes during saturation creates cyclic matches.
+        for node in expr {
+            let node = node.clone().map_children(|id| ids[usize::from(id)]);
+            let graph = &mut runner.egraph;
+            let id = match node {
+                RpqPlan::Alt([a, b]) if extends_with_star(graph, a, b) => b,
+                RpqPlan::Alt([a, b]) if extends_with_star(graph, b, a) => a,
+                _ => graph.add(node),
+            };
+            ids.push(id);
+        }
+        runner.roots.push(ids[usize::from(expr.root())]);
+        runner.run(&*RULES)
     }
 
     fn extract_with<C: egg::CostFunction<RpqPlan>>(
@@ -57,6 +69,12 @@ impl EGraphOptimizer {
     fn optimize_expr_pang_hybrid(&self, expr: RecExpr<RpqPlan>, n: usize) -> RecExpr<RpqPlan> {
         Self::extract_with(&expr, PangHybridCostFn::new(n as f64))
     }
+}
+
+// Before saturation each interned class contains exactly one syntax node.
+fn extends_with_star(graph: &EGraph<RpqPlan, ()>, prefix: Id, sequence: Id) -> bool {
+    matches!(graph[sequence].nodes.as_slice(), [RpqPlan::Seq([first, suffix])]
+        if *first == prefix && matches!(graph[*suffix].nodes.as_slice(), [RpqPlan::Star(_)]))
 }
 
 impl RpqOptimizer for EGraphOptimizer {
@@ -83,6 +101,62 @@ impl RpqOptimizer for EGraphOptimizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kleene_rewrites_expose_the_alternative_plans() {
+        for (input, alternative) in [
+            ("(+ (/ 1 (* 2)))", "(/ 1 (* (| 1 2)))"),
+            (
+                "(/ (* (/ 1 (* 2))) dst)",
+                "(| dst (/ 1 (/ (* (| 1 2)) dst)))",
+            ),
+            ("(/ (* 1) (* 1))", "(* 1)"),
+            ("(/ 1 (* 1))", "(+ 1)"),
+            ("(/ (* 1) 1)", "(+ 1)"),
+        ] {
+            let runner = EGraphOptimizer::runner(&input.parse().unwrap());
+            let id = runner
+                .egraph
+                .lookup_expr(&alternative.parse().unwrap())
+                .unwrap();
+            assert_eq!(
+                runner.egraph.find(id),
+                runner.egraph.find(runner.roots[0]),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn absorption_folds_nested_unions_before_saturation() {
+        for (input, simplified) in [
+            ("(| 1 (/ 1 (* 2)))", "(/ 1 (* 2))"),
+            ("(| (/ 1 (* 2)) 1)", "(/ 1 (* 2))"),
+            (
+                "(| (| (/ 1 (* 2)) 1) (/ (| 1 (/ 1 (* 2))) (* 3)))",
+                "(/ (/ 1 (* 2)) (* 3))",
+            ),
+        ] {
+            let simplified = simplified.parse().unwrap();
+            let runner = EGraphOptimizer::runner(&input.parse().unwrap());
+            assert!(matches!(
+                runner.stop_reason,
+                Some(egg::StopReason::Saturated)
+            ));
+            let id = runner.egraph.lookup_expr(&simplified).unwrap();
+            assert_eq!(runner.egraph.find(id), runner.egraph.find(runner.roots[0]));
+            assert_eq!(
+                runner.egraph.total_size(),
+                EGraphOptimizer::runner(&simplified).egraph.total_size()
+            );
+        }
+        for input in ["(| 3 (/ 1 (* 2)))", "(| 1 (/ 1 (+ 2)))"] {
+            let expr = input.parse().unwrap();
+            let runner = EGraphOptimizer::runner(&expr);
+            let id = runner.egraph.lookup_expr(&expr).unwrap();
+            assert_eq!(runner.egraph.find(id), runner.egraph.find(runner.roots[0]));
+        }
+    }
 
     #[test]
     fn shared_rules_expose_collapsed_closures_in_all_endpoint_contexts() {
