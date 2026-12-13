@@ -147,13 +147,13 @@ impl PangHybridCostFn {
         )
     }
 
-    fn core_product(&self, a: &CoreEstimate, b: &CoreEstimate, denominator: f64) -> CoreEstimate {
+    fn core_product(&self, a: &CoreEstimate, b: &CoreEstimate) -> CoreEstimate {
         if a.nnz == 0.0 || b.nnz == 0.0 {
             return CoreEstimate::default();
         }
-        // Retain the previous scalar compatibility heuristic for the core.
-        // Seq and closure still choose their original kinds of denominator.
-        let join = a.cols * b.rows / denominator.max(1.0);
+        // Without measured overlap, assume the smaller join-key support is
+        // contained in the larger. Both supports refer to the middle vertex.
+        let join = a.cols.min(b.rows);
         let nnz = (join * (a.nnz / a.cols) * (b.nnz / b.rows))
             .min(a.rows * b.cols)
             .min(self.n * self.n);
@@ -191,15 +191,10 @@ impl PangHybridCostFn {
         }
     }
 
-    fn product(
-        &self,
-        a: &PangHybridEstimate,
-        b: &PangHybridEstimate,
-        denominator: f64,
-    ) -> (PangHybridEstimate, f64) {
+    fn product(&self, a: &PangHybridEstimate, b: &PangHybridEstimate) -> (PangHybridEstimate, f64) {
         // Keep the physical work proxy on the full materialized matrices.
         let work = a.estimate.nnz * b.estimate.nnz / a.estimate.rows.max(b.estimate.cols).max(1.0);
-        let mut core = self.core_product(&a.core, &b.core, denominator);
+        let mut core = self.core_product(&a.core, &b.core);
         if a.has_identity {
             core = self.core_union(&core, &b.core);
         }
@@ -258,23 +253,23 @@ impl PangHybridCostFn {
         let initial = if single {
             step.core.nnz
         } else if left {
-            self.product(&step, &result, self.n.max(1.0)).0.core.nnz
+            self.product(&step, &result).0.core.nnz
         } else {
-            self.product(&result, &step, self.n.max(1.0)).0.core.nnz
+            self.product(&result, &step).0.core.nnz
         };
         let steps = self.closure_steps(&step, initial);
         let mut score = body.estimate.score + if single { 0.0 } else { seed.estimate.score };
         if single || (step.core.nnz > 0.0 && seed.estimate.nnz > 0.0) {
             for _ in 0..steps - usize::from(single) {
                 let (product, work) = if left {
-                    self.product(&body, &result, self.n.max(1.0))
+                    self.product(&body, &result)
                 } else {
-                    self.product(&result, &body, self.n.max(1.0))
+                    self.product(&result, &body)
                 };
                 let next_power = if left {
-                    self.product(&step, &power, self.n.max(1.0)).0
+                    self.product(&step, &power).0
                 } else {
-                    self.product(&power, &step, self.n.max(1.0)).0
+                    self.product(&power, &step).0
                 };
                 let mut next = if next_power.core.nnz < 1.0 {
                     result.clone()
@@ -323,7 +318,7 @@ impl CostFunction<RpqPlan> for PangHybridCostFn {
             RpqPlan::NamedVertex(_) => self.vertex(),
             RpqPlan::Seq([a, b]) => {
                 let (a, b) = (costs(*a), costs(*b));
-                let (mut out, work) = self.product(&a, &b, a.core.rows.max(b.core.cols).max(1.0));
+                let (mut out, work) = self.product(&a, &b);
                 out.estimate.score = a.estimate.score + b.estimate.score + work;
                 out
             }
@@ -379,6 +374,52 @@ mod tests {
     }
 
     #[test]
+    fn seq_and_directed_closures_agree_on_the_first_product() {
+        // coauthor / predecessor on RPQBench. For either direction the depth
+        // heuristic budgets one step, so the closure adds exactly AB to its seed.
+        let mut model = PangHybridCostFn::new(57_761_174.0);
+        let a = model.relation(core(333.0, 170.0, 333.0, None), false, 0.0);
+        let b = model.relation(core(63.0, 63.0, 63.0, None), false, 0.0);
+        let ids = [Id::from(0), Id::from(1)];
+        let inputs = |id: Id| if id == ids[0] { a.clone() } else { b.clone() };
+        let ab = model.cost(&RpqPlan::Seq(ids), inputs);
+        assert_eq!(ab.core.nnz, 63.0);
+        for (node, seed, bound_column) in [
+            (RpqPlan::LStar(ids), &b, true),
+            (RpqPlan::RStar(ids), &a, false),
+        ] {
+            let mut expected = model.alternate(seed, &ab).core;
+            if bound_column {
+                expected.cols = seed.core.cols;
+            } else {
+                expected.rows = seed.core.rows;
+            }
+            let result = model.cost(&node, inputs);
+            assert_same_relation(&result, &model.relation(expected, false, 0.0));
+        }
+    }
+
+    #[test]
+    fn unary_closures_use_the_seq_estimate_for_the_square() {
+        let mut model = PangHybridCostFn::new(1024.0);
+        let a = model.relation(core(64.0, 16.0, 32.0, None), false, 0.0);
+        assert_eq!(model.closure_steps(&a, a.core.nnz), 2);
+        let child = Id::from(0);
+        let square = model.cost(&RpqPlan::Seq([child, child]), |_| a.clone());
+        let mut positive = model.alternate(&a, &square).core;
+        // A and AA share A's outer supports.
+        positive.rows = a.core.rows;
+        positive.cols = a.core.cols;
+        for (node, reflexive) in [
+            (RpqPlan::Plus([child]), false),
+            (RpqPlan::Star([child]), true),
+        ] {
+            let actual = model.cost(&node, |_| a.clone());
+            assert_same_relation(&actual, &model.relation(positive.clone(), reflexive, 0.0));
+        }
+    }
+
+    #[test]
     fn full_identity_does_not_enlarge_the_core() {
         let model = PangHybridCostFn::new(100_000_000.0);
         let star = model.relation(core(100.0, 20.0, 30.0, None), true, 0.0);
@@ -405,8 +446,8 @@ mod tests {
                 );
                 for has_identity in [false, true] {
                     let a = model.relation(stats.clone(), has_identity, 0.0);
-                    assert_same_relation(&a, &model.product(&identity, &a, 1.0).0);
-                    assert_same_relation(&a, &model.product(&a, &identity, model.n.max(1.0)).0);
+                    assert_same_relation(&a, &model.product(&identity, &a).0);
+                    assert_same_relation(&a, &model.product(&a, &identity).0);
                     if has_identity {
                         let want = model.n + stats.nnz - stats.diagonal_lower;
                         assert_eq!(a.nnz_lower, want);
@@ -435,7 +476,7 @@ mod tests {
         let model = PangHybridCostFn::new(100_000_000.0);
         let a = model.relation(core(2.0, 2.0, 2.0, None), true, 0.0);
         let b = model.vertex();
-        let out = model.product(&a, &b, model.n).0;
+        let out = model.product(&a, &b).0;
         assert!(!out.has_identity);
         assert!(out.core.nnz >= b.core.nnz);
         assert!(out.core.rows >= b.core.rows);
@@ -448,7 +489,7 @@ mod tests {
         let model = PangHybridCostFn::new(100.0);
         let a = model.relation(core(2.0, 2.0, 2.0, None), true, 0.0);
         let b = model.relation(core(3.0, 3.0, 3.0, None), true, 0.0);
-        let out = model.product(&a, &b, 3.0).0;
+        let out = model.product(&a, &b).0;
         assert!(out.has_identity);
         assert!(out.core.nnz >= 3.0);
         assert!(out.core.rows >= 3.0);
@@ -532,9 +573,9 @@ mod tests {
         let model = PangHybridCostFn::new(100.0);
         let a = model.relation(CoreEstimate::default(), true, 0.0);
         let b = model.vertex();
-        let (_, work) = model.product(&a, &b, 1.0);
+        let (_, work) = model.product(&a, &b);
         assert_eq!(work, 1.0);
-        let (_, work) = model.product(&a, &a, 1.0);
+        let (_, work) = model.product(&a, &a);
         assert_eq!(work, 100.0);
     }
 }

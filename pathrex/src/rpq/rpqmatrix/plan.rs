@@ -66,5 +66,8 @@ pub(super) fn make_rules() -> Vec<egg::Rewrite<RpqPlan, ()>> {
         rewrite!("distribute-4"; "(| (/ ?a ?c) (/ ?b ?c))" => "(/ (| ?a ?b) ?c)"),
         rewrite!("build-lstar"; "(/ (* ?a) ?b)" => "(l* ?a ?b)"),
         rewrite!("build-rstar"; "(/ ?a (* ?b))" => "(*r ?a ?b)"),
+        // B+ takes one mandatory B step before the seeded closure.
+        rewrite!("build-lstar-from-plus"; "(/ (+ ?b) ?t)" => "(l* ?b (/ ?b ?t))"),
+        rewrite!("build-rstar-from-plus"; "(/ ?s (+ ?b))" => "(*r (/ ?s ?b) ?b)"),
     ]
 }

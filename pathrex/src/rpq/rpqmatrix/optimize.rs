@@ -113,6 +113,8 @@ mod tests {
             ("(/ (* 1) (* 1))", "(* 1)"),
             ("(/ 1 (* 1))", "(+ 1)"),
             ("(/ (* 1) 1)", "(+ 1)"),
+            ("(/ src (+ 1))", "(*r (/ src 1) 1)"),
+            ("(/ (+ 1) dst)", "(l* 1 (/ 1 dst))"),
         ] {
             let runner = EGraphOptimizer::runner(&input.parse().unwrap());
             let id = runner

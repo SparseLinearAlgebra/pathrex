@@ -134,6 +134,44 @@ fn matrix_entry_set(result: &RpqMatrixResult, row: GrB_Index, col: GrB_Index) ->
 }
 
 #[test]
+fn directed_plus_requires_a_first_step_at_either_endpoint() {
+    let graph = build_graph(&[("a", "b", "p"), ("b", "c", "p"), ("d", "d", "p")]);
+    let evaluator = RpqMatrixEvaluator::optimized(PangHybrid);
+    for (subject, object, closure, pairs) in [
+        (
+            named_ep("a"),
+            var("y"),
+            "right_closure",
+            &[("a", "b"), ("a", "c")][..],
+        ),
+        (
+            var("x"),
+            named_ep("c"),
+            "left_closure",
+            &[("a", "c"), ("b", "c")][..],
+        ),
+        (named_ep("c"), var("y"), "right_closure", &[][..]),
+        (var("x"), named_ep("a"), "left_closure", &[][..]),
+        (named_ep("d"), var("y"), "right_closure", &[("d", "d")][..]),
+        (var("x"), named_ep("d"), "left_closure", &[("d", "d")][..]),
+    ] {
+        let query = rq(subject, PathExpr::OneOrMore(Box::new(label("p"))), object);
+        let plan = evaluator.explain(&query, &graph).unwrap();
+        assert_eq!(plan.nodes[plan.root].operation, closure);
+        let result = evaluator.evaluate(&query, &graph).unwrap();
+        assert_eq!(result.nnz, pairs.len() as u64);
+        for &(from, to) in pairs {
+            let row = graph.get_node_id(from).unwrap() as GrB_Index;
+            let col = graph.get_node_id(to).unwrap() as GrB_Index;
+            assert!(
+                matrix_entry_set(&result, row, col),
+                "{query:?}: {from} -> {to}"
+            );
+        }
+    }
+}
+
+#[test]
 fn nested_star_sequence_rewrites_preserve_pairs_and_fixed_endpoints() {
     for edges in [
         vec![("0", "1", "b"), ("1", "2", "a"), ("3", "3", "unused")],

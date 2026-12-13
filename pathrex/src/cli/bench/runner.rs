@@ -183,6 +183,26 @@ fn elapsed_ns(start: Instant) -> f64 {
     start.elapsed().as_nanos() as f64
 }
 
+// The benchmark CLI runs samples sequentially in a dedicated process. A
+// blocked native kernel must be interruptible even if it never returns to Rust.
+#[cfg(unix)]
+struct SampleAlarm;
+
+#[cfg(unix)]
+impl SampleAlarm {
+    fn start(seconds: u32) -> Self {
+        unsafe { libc::alarm(seconds) };
+        Self
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SampleAlarm {
+    fn drop(&mut self) {
+        unsafe { libc::alarm(0) };
+    }
+}
+
 fn run_fixed_group<E>(
     args: &BenchArgs,
     evaluator: E,
@@ -193,13 +213,21 @@ where
     E: Evaluator<Query = RpqQuery, Error = RpqError>,
     E::Result: ResultCount,
 {
+    #[cfg(unix)]
+    let timeout = std::env::var("RPQ_QUERY_TIMEOUT_S")
+        .ok()
+        .map(|s| s.parse::<u32>().expect("invalid RPQ_QUERY_TIMEOUT_S"));
     for _ in 0..args.fixed_warm_up_runs() {
+        #[cfg(unix)]
+        let _alarm = timeout.map(SampleAlarm::start);
         let _ = black_box(evaluator.evaluate(query, graph)?);
     }
 
     let mut total_samples = Vec::with_capacity(args.fixed_runs() as usize);
     let mut result_count = None;
     for _ in 0..args.fixed_runs() {
+        #[cfg(unix)]
+        let _alarm = timeout.map(SampleAlarm::start);
         let start = Instant::now();
         let result = black_box(evaluator.evaluate(query, graph)?);
         total_samples.push(elapsed_ns(start));
@@ -207,12 +235,16 @@ where
     }
 
     for _ in 0..args.fixed_warm_up_runs() {
+        #[cfg(unix)]
+        let _alarm = timeout.map(SampleAlarm::start);
         let mut prepared = evaluator.prepare(query, graph)?;
         let _ = black_box(prepared.execute()?);
     }
 
     let mut ffi_samples = Vec::with_capacity(args.fixed_runs() as usize);
     for _ in 0..args.fixed_runs() {
+        #[cfg(unix)]
+        let _alarm = timeout.map(SampleAlarm::start);
         let mut prepared = evaluator.prepare(query, graph)?;
         let start = Instant::now();
         let result = black_box(prepared.execute()?);
