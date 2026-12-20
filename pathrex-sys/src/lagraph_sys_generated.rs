@@ -314,12 +314,6 @@ pub enum RPQMatrixOp {
     RPQ_MATRIX_OP_KLEENE_L = 4,
     RPQ_MATRIX_OP_KLEENE_R = 5,
     RPQ_MATRIX_OP_KLEENE_PLUS = 6,
-    RPQ_MATRIX_OP_CONCAT_LEFT_ID = 7,
-    RPQ_MATRIX_OP_CONCAT_RIGHT_ID = 8,
-    RPQ_MATRIX_OP_CONCAT_BOTH_ID = 9,
-    RPQ_MATRIX_OP_KLEENE_L_SEED_ID = 10,
-    RPQ_MATRIX_OP_KLEENE_R_SEED_ID = 11,
-    RPQ_MATRIX_OP_ADD_ID = 12,
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -329,6 +323,7 @@ pub struct RPQMatrixPlan {
     pub rhs: *mut RPQMatrixPlan,
     pub mat: GrB_Matrix,
     pub res_mat: GrB_Matrix,
+    pub nullable: bool,
 }
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]

@@ -104,24 +104,30 @@ pub fn materialize_with_storage<G: GraphDecomposition>(
     graph: &G,
     storage: MatrixStorage,
 ) -> Result<(Vec<RPQMatrixPlan>, Vec<GraphblasMatrix>), RpqError> {
+    use RPQMatrixOp::*;
+
     let null_plan = RPQMatrixPlan {
-        op: RPQMatrixOp::RPQ_MATRIX_OP_LABEL,
+        op: RPQ_MATRIX_OP_LABEL,
         lhs: null_mut(),
         rhs: null_mut(),
         mat: null_mut(),
         res_mat: null_mut(),
+        nullable: false,
     };
-    // Every intermediate denotes core ∪ (I if nullable). Allocate the possible
-    // materialization node up front: children are pointers into this vector.
-    let mut plans = vec![null_plan; expr.len() + 1];
+    // Allocate once: child pointers refer to elements of this vector.
+    let mut plans = vec![null_plan; expr.len()];
     let base = plans.as_mut_ptr();
+    let unary = |op, child: Id| RPQMatrixPlan {
+        op,
+        rhs: unsafe { base.add(usize::from(child)) },
+        ..null_plan
+    };
     let binary = |op, l: Id, r: Id| RPQMatrixPlan {
         op,
         lhs: unsafe { base.add(usize::from(l)) },
         rhs: unsafe { base.add(usize::from(r)) },
         ..null_plan
     };
-    let mut nullable = vec![false; expr.len()];
     let mut owned_matrices: Vec<GraphblasMatrix> = Vec::new();
     let n = graph.num_nodes() as GrB_Index;
 
@@ -130,13 +136,7 @@ pub fn materialize_with_storage<G: GraphDecomposition>(
             RpqPlan::Label(label) => {
                 let lg = graph.get_graph_with_storage(&label.name, storage)?;
                 let mat = unsafe { (*lg.inner).A };
-                RPQMatrixPlan {
-                    op: RPQMatrixOp::RPQ_MATRIX_OP_LABEL,
-                    lhs: null_mut(),
-                    rhs: null_mut(),
-                    mat,
-                    res_mat: null_mut(),
-                }
+                RPQMatrixPlan { mat, ..null_plan }
             }
 
             RpqPlan::NamedVertex(name) => {
@@ -155,73 +155,18 @@ pub fn materialize_with_storage<G: GraphDecomposition>(
                     )));
                 }
                 owned_matrices.push(GraphblasMatrix::from_raw(mat));
-                RPQMatrixPlan {
-                    op: RPQMatrixOp::RPQ_MATRIX_OP_LABEL,
-                    lhs: null_mut(),
-                    rhs: null_mut(),
-                    mat,
-                    res_mat: null_mut(),
-                }
+                RPQMatrixPlan { mat, ..null_plan }
             }
 
-            RpqPlan::Star([child]) | RpqPlan::Plus([child]) => {
-                let child = usize::from(*child);
-                nullable[id] = matches!(node, RpqPlan::Star(_)) || nullable[child];
-                RPQMatrixPlan {
-                    op: RPQMatrixOp::RPQ_MATRIX_OP_KLEENE_PLUS,
-                    rhs: unsafe { base.add(child) },
-                    ..null_plan
-                }
-            }
-            RpqPlan::Seq([l, r]) => {
-                use RPQMatrixOp::*;
-                let (left_id, right_id) = (nullable[usize::from(*l)], nullable[usize::from(*r)]);
-                nullable[id] = left_id && right_id;
-                let op = match (left_id, right_id) {
-                    (true, true) => RPQ_MATRIX_OP_CONCAT_BOTH_ID,
-                    (true, false) => RPQ_MATRIX_OP_CONCAT_LEFT_ID,
-                    (false, true) => RPQ_MATRIX_OP_CONCAT_RIGHT_ID,
-                    (false, false) => RPQ_MATRIX_OP_CONCAT,
-                };
-                binary(op, *l, *r)
-            }
-            RpqPlan::Alt([l, r]) => {
-                nullable[id] = nullable[usize::from(*l)] || nullable[usize::from(*r)];
-                binary(RPQMatrixOp::RPQ_MATRIX_OP_LOR, *l, *r)
-            }
-            // Empty steps in the repeated body do not change a closure.
-            // Only the seed contributes an implicit full I to the result.
-            RpqPlan::LStar([l, r]) => {
-                nullable[id] = nullable[usize::from(*r)];
-                let op = if nullable[id] {
-                    RPQMatrixOp::RPQ_MATRIX_OP_KLEENE_L_SEED_ID
-                } else {
-                    RPQMatrixOp::RPQ_MATRIX_OP_KLEENE_L
-                };
-                binary(op, *l, *r)
-            }
-            RpqPlan::RStar([l, r]) => {
-                nullable[id] = nullable[usize::from(*l)];
-                let op = if nullable[id] {
-                    RPQMatrixOp::RPQ_MATRIX_OP_KLEENE_R_SEED_ID
-                } else {
-                    RPQMatrixOp::RPQ_MATRIX_OP_KLEENE_R
-                };
-                binary(op, *l, *r)
-            }
+            RpqPlan::Star([child]) => unary(RPQ_MATRIX_OP_KLEENE, *child),
+            RpqPlan::Plus([child]) => unary(RPQ_MATRIX_OP_KLEENE_PLUS, *child),
+            RpqPlan::Seq([l, r]) => binary(RPQ_MATRIX_OP_CONCAT, *l, *r),
+            RpqPlan::Alt([l, r]) => binary(RPQ_MATRIX_OP_LOR, *l, *r),
+            RpqPlan::LStar([l, r]) => binary(RPQ_MATRIX_OP_KLEENE_L, *l, *r),
+            RpqPlan::RStar([l, r]) => binary(RPQ_MATRIX_OP_KLEENE_R, *l, *r),
         };
     }
 
-    let root = expr.len() - 1;
-    if nullable[root] {
-        plans[root + 1] = RPQMatrixPlan {
-            op: RPQMatrixOp::RPQ_MATRIX_OP_ADD_ID,
-            rhs: unsafe { base.add(root) },
-            ..null_plan
-        };
-    } else {
-        plans.pop();
-    }
     Ok((plans, owned_matrices))
 }
 
@@ -296,11 +241,15 @@ mod tests {
                     }
                     let (plans, owned_matrices) =
                         materialize_with_storage(&expr, &graph, storage).unwrap();
-                    let added = plans
-                        .iter()
-                        .filter(|p| p.op == RPQMatrixOp::RPQ_MATRIX_OP_ADD_ID)
-                        .count();
-                    assert_eq!(added, usize::from(!bound));
+                    assert_eq!(plans.len(), expr.len());
+                    assert_eq!(
+                        plans[usize::from(a_star)].op,
+                        RPQMatrixOp::RPQ_MATRIX_OP_KLEENE
+                    );
+                    assert_eq!(
+                        plans[usize::from(b_star)].op,
+                        RPQMatrixOp::RPQ_MATRIX_OP_KLEENE
+                    );
                     let mut prepared = PreparedRpqMatrix {
                         plans,
                         _owned_matrices: owned_matrices,
