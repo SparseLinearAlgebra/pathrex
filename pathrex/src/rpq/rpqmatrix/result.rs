@@ -39,7 +39,7 @@ impl ResultCount for RpqMatrixResult {
 
 pub struct PreparedRpqMatrix {
     pub(super) plans: Vec<RPQMatrixPlan>,
-    pub(super) owned_matrices: Vec<GrB_Matrix>,
+    pub(super) _owned_matrices: Vec<GraphblasMatrix>,
     pub(super) storage: MatrixStorage,
 }
 
@@ -55,11 +55,17 @@ impl PreparedEvaluator for PreparedRpqMatrix {
         let mut nnz: GrB_Index = 0;
         let result = unsafe {
             la_ok!(LAGraph_RPQMatrix(&mut nnz, root_ptr)).and_then(|()| {
-                let mut matrix_inner = null_mut();
-                grb_ok!(GrB_Matrix_dup(&mut matrix_inner, (*root_ptr).res_mat))?;
-                Ok(GraphblasMatrix {
-                    inner: matrix_inner,
-                })
+                // A label or selector borrows its matrix. Every other operation
+                // owns the result and can transfer it out of the plan.
+                let root = &mut *root_ptr;
+                let inner = if root.res_mat == root.mat {
+                    let mut duplicate = null_mut();
+                    grb_ok!(GrB_Matrix_dup(&mut duplicate, root.res_mat))?;
+                    duplicate
+                } else {
+                    std::mem::replace(&mut root.res_mat, null_mut())
+                };
+                Ok(GraphblasMatrix { inner })
             })
         };
         // Clear partial core matrices as well, so a failed solve can be retried.
@@ -71,15 +77,5 @@ impl PreparedEvaluator for PreparedRpqMatrix {
             nnz: nnz as u64,
             matrix,
         })
-    }
-}
-
-impl Drop for PreparedRpqMatrix {
-    fn drop(&mut self) {
-        for mat in &mut self.owned_matrices {
-            unsafe {
-                LAGraph_RPQMatrix_Free(mat);
-            }
-        }
     }
 }

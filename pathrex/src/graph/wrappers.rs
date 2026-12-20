@@ -10,7 +10,7 @@ use std::fs::File;
 use std::os::fd::IntoRawFd;
 use std::path::Path;
 use std::sync::{
-    Mutex, Once,
+    Mutex, OnceLock,
     atomic::{AtomicU8, Ordering},
 };
 
@@ -22,7 +22,7 @@ use crate::{
 
 use super::GraphError;
 
-static GRB_INIT: Once = Once::new();
+static GRB_INIT: OnceLock<Result<(), (GrB_Info, String)>> = OnceLock::new();
 static GLOBAL_MATRIX_STORAGE_HINT: AtomicU8 = AtomicU8::new(0);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,11 +48,16 @@ impl MatrixStorage {
 }
 
 pub(crate) fn ensure_grb_init() -> Result<(), GraphError> {
-    let mut result = Ok(());
-    GRB_INIT.call_once(|| {
-        result = unsafe { la_ok!(LAGraph_Init()) };
-    });
-    result
+    GRB_INIT
+        .get_or_init(|| {
+            // la_ok! always reports the native status and message.
+            unsafe { la_ok!(LAGraph_Init()) }.map_err(|error| match error {
+                GraphError::LAGraph(code, message) => (code, message),
+                _ => unreachable!("unexpected error from la_ok!"),
+            })
+        })
+        .clone()
+        .map_err(|(code, message)| GraphError::LAGraph(code, message))
 }
 
 pub(crate) fn set_global_matrix_storage_hint(storage: MatrixStorage) -> Result<(), GraphError> {

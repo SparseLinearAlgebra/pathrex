@@ -103,6 +103,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn directed_closure_must_not_select_its_own_class_as_seed() {
+        use super::super::plan::LabelMeta;
+        let mut expr: RecExpr<RpqPlan> = "(/ x (/ (+ (/ (* c) (/ a a))) (/ b (/ (+ b) (* b)))))"
+            .parse()
+            .unwrap();
+        for node in expr.as_mut() {
+            if let RpqPlan::NamedVertex(name) = node {
+                let (nvals, nonzero_rows, nonzero_cols) = match name.as_str() {
+                    "a" => (3, 3, 1),
+                    "b" => (3, 2, 3),
+                    "c" => (1, 1, 1),
+                    _ => continue,
+                };
+                *node = RpqPlan::Label(LabelMeta {
+                    name: name.clone(),
+                    nvals,
+                    nonzero_rows,
+                    nonzero_cols,
+                });
+            }
+        }
+        let runner = EGraphOptimizer::runner(&expr);
+        let extractor = Extractor::new(&runner.egraph, PangHybridCostFn::new(6.0));
+        // Inspect the chosen edges before building the RecExpr. A regression
+        // would otherwise hang inside find_best.
+        let mut pending = runner.roots.clone();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(id) = pending.pop() {
+            let id = runner.egraph.find(id);
+            if seen.insert(id) {
+                for &child in extractor.find_best_node(id).children() {
+                    let child = runner.egraph.find(child);
+                    assert!(extractor.find_best_cost(child) < extractor.find_best_cost(id));
+                    pending.push(child);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn kleene_rewrites_expose_the_alternative_plans() {
         for (input, alternative) in [
             ("(+ (/ 1 (* 2)))", "(/ 1 (* (| 1 2)))"),

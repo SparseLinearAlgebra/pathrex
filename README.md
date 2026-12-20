@@ -231,7 +231,12 @@ Named endpoints appear as single-entry diagonal selectors.
 
 `bench --results-jsonl samples.jsonl` appends one JSON record after each
 successfully completed query/algorithm group. Records include summary timings
-and raw `total_ns` / `ffi_only_ns` samples in fixed-runs mode. Writes and fsync
+and paired samples in fixed-runs mode. Each measured run prepares the plan
+once and executes it once. In both JSONL and `.runs.json`, `total_ns[i]` equals
+`prepare_ns[i]` plus `ffi_only_ns[i]`. The latter covers the entire prepared
+execute call, including native result handling. Counting results and dropping
+the prepared plan happen outside the timer. Criterion still measures separate
+series. Writes and fsync
 occur outside measured intervals. The usual final JSON and `.runs.json` files
 are still produced.
 

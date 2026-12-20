@@ -136,7 +136,7 @@ impl Evaluator for RpqMatrixEvaluator {
 
         Ok(PreparedRpqMatrix {
             plans,
-            owned_matrices,
+            _owned_matrices: owned_matrices,
             storage,
         })
     }

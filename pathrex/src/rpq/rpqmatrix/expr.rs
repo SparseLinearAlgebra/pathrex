@@ -3,7 +3,7 @@ use std::ptr::null_mut;
 use egg::{Id, RecExpr};
 
 use super::plan::{LabelMeta, RpqPlan};
-use crate::graph::{GraphDecomposition, MatrixStorage};
+use crate::graph::{GraphDecomposition, GraphblasMatrix, MatrixStorage};
 use crate::grb_ok;
 use crate::lagraph_sys::*;
 use crate::rpq::{Endpoint, PathExpr, RpqError, RpqQuery};
@@ -103,7 +103,7 @@ pub fn materialize_with_storage<G: GraphDecomposition>(
     expr: &RecExpr<RpqPlan>,
     graph: &G,
     storage: MatrixStorage,
-) -> Result<(Vec<RPQMatrixPlan>, Vec<GrB_Matrix>), RpqError> {
+) -> Result<(Vec<RPQMatrixPlan>, Vec<GraphblasMatrix>), RpqError> {
     let null_plan = RPQMatrixPlan {
         op: RPQMatrixOp::RPQ_MATRIX_OP_LABEL,
         lhs: null_mut(),
@@ -122,7 +122,7 @@ pub fn materialize_with_storage<G: GraphDecomposition>(
         ..null_plan
     };
     let mut nullable = vec![false; expr.len()];
-    let mut owned_matrices: Vec<GrB_Matrix> = Vec::new();
+    let mut owned_matrices: Vec<GraphblasMatrix> = Vec::new();
     let n = graph.num_nodes() as GrB_Index;
 
     for (id, node) in expr.as_ref().iter().enumerate() {
@@ -154,7 +154,7 @@ pub fn materialize_with_storage<G: GraphDecomposition>(
                         GrB_Info::GrB_INVALID_VALUE,
                     )));
                 }
-                owned_matrices.push(mat);
+                owned_matrices.push(GraphblasMatrix::from_raw(mat));
                 RPQMatrixPlan {
                     op: RPQMatrixOp::RPQ_MATRIX_OP_LABEL,
                     lhs: null_mut(),
@@ -231,6 +231,21 @@ mod tests {
     use crate::utils::build_graph;
 
     #[test]
+    fn missing_second_vertex_drops_first_selector() {
+        let graph = build_graph(&[("a", "b", "p")]);
+        let query = RpqQuery {
+            subject: Endpoint::Named("a".into()),
+            path: PathExpr::Label("p".into()),
+            object: Endpoint::Named("missing".into()),
+        };
+        let expr = query_to_expr(&query, &graph).unwrap();
+        assert!(matches!(
+            materialize_with_storage(&expr, &graph, MatrixStorage::Csr),
+            Err(RpqError::VertexNotFound(name)) if name == "missing"
+        ));
+    }
+
+    #[test]
     fn one_or_more_keeps_a_native_plus_node() {
         let graph = build_graph(&[("a", "b", "p")]);
         let query = RpqQuery {
@@ -288,7 +303,7 @@ mod tests {
                     assert_eq!(added, usize::from(!bound));
                     let mut prepared = PreparedRpqMatrix {
                         plans,
-                        owned_matrices,
+                        _owned_matrices: owned_matrices,
                         storage,
                     };
                     for _ in 0..2 {

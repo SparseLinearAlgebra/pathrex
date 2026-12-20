@@ -53,6 +53,9 @@ pub(super) struct PangHybridEstimate {
     core: CoreEstimate,
     has_identity: bool,
     nnz_lower: f64,
+    // Ensure a parent ranks strictly above its children even when its
+    // additional work is zero or disappears during floating-point addition.
+    equal_score_depth: u32,
 }
 impl PartialEq for PangHybridEstimate {
     fn eq(&self, other: &Self) -> bool {
@@ -68,7 +71,10 @@ impl PartialOrd for PangHybridEstimate {
 impl Ord for PangHybridEstimate {
     fn cmp(&self, other: &Self) -> Ordering {
         self.estimate
-            .cmp(&other.estimate)
+            .score
+            .total_cmp(&other.estimate.score)
+            .then(self.equal_score_depth.cmp(&other.equal_score_depth))
+            .then_with(|| self.estimate.cmp(&other.estimate))
             .then(self.nnz_lower.total_cmp(&other.nnz_lower))
     }
 }
@@ -116,6 +122,7 @@ impl PangHybridCostFn {
             core,
             has_identity,
             nnz_lower,
+            equal_score_depth: 0,
         }
     }
 
@@ -313,7 +320,19 @@ impl CostFunction<RpqPlan> for PangHybridCostFn {
         node: &RpqPlan,
         mut costs: C,
     ) -> PangHybridEstimate {
-        match node {
+        let mut max_score = f64::NEG_INFINITY;
+        let mut depth = 0;
+        let mut costs = |id| {
+            let child = costs(id);
+            if child.estimate.score > max_score {
+                max_score = child.estimate.score;
+                depth = child.equal_score_depth;
+            } else if child.estimate.score == max_score {
+                depth = depth.max(child.equal_score_depth);
+            }
+            child
+        };
+        let mut result = match node {
             RpqPlan::Label(meta) => self.label(meta),
             RpqPlan::NamedVertex(_) => self.vertex(),
             RpqPlan::Seq([a, b]) => {
@@ -342,13 +361,37 @@ impl CostFunction<RpqPlan> for PangHybridCostFn {
             }
             RpqPlan::LStar([a, b]) => self.closure(costs(*a), costs(*b), true, false, false),
             RpqPlan::RStar([a, b]) => self.closure(costs(*b), costs(*a), false, false, false),
-        }
+        };
+        debug_assert!(result.estimate.score >= max_score);
+        result.equal_score_depth = if result.estimate.score == max_score {
+            depth + 1
+        } else {
+            0
+        };
+        result
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_increment_still_increases_the_extraction_cost() {
+        let mut model = PangHybridCostFn::new(6.0);
+        let seed = model.relation(CoreEstimate::default(), false, 5.0);
+        let body = model.vertex();
+        let node = RpqPlan::RStar([Id::from(0), Id::from(1)]);
+        let result = model.cost(&node, |i| {
+            if i == Id::from(0) {
+                seed.clone()
+            } else {
+                body.clone()
+            }
+        });
+        assert_eq!(seed.estimate.score, result.estimate.score);
+        assert!(result > seed);
+    }
 
     fn core(nnz: f64, rows: f64, cols: f64, diagonal: Option<f64>) -> CoreEstimate {
         CoreEstimate {

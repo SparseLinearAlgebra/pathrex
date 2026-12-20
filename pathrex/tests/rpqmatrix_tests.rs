@@ -756,3 +756,30 @@ fn test_pang_hybrid_optimizer_give_same_result_unoptimized_way_3() {
         );
     }
 }
+
+#[test]
+fn results_outlive_reuse_plan_and_graph() {
+    for path in [
+        label("a"),
+        PathExpr::OneOrMore(Box::new(label("a"))),
+        PathExpr::ZeroOrMore(Box::new(label("a"))),
+    ] {
+        let (first, row, col) = {
+            let graph = build_graph(&[("x", "y", "a"), ("y", "z", "a")]);
+            let query = rq(var("s"), path, var("t"));
+            let mut plan = RpqMatrixEvaluator::default()
+                .prepare(&query, &graph)
+                .unwrap();
+            let first = plan.execute().unwrap();
+            let second = plan.execute().unwrap();
+            assert_ne!(first.matrix.inner, second.matrix.inner);
+            assert_eq!(first.nnz, second.nnz);
+            (
+                first,
+                graph.get_node_id("x").unwrap() as GrB_Index,
+                graph.get_node_id("y").unwrap() as GrB_Index,
+            )
+        };
+        assert!(matrix_entry_set(&first, row, col));
+    }
+}
