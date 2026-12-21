@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -14,45 +13,6 @@ use crate::cli::output::{AlgoResult, AlgoTiming, AlgoTimingSamples, QueryResult,
 use crate::eval::{Evaluator, PreparedEvaluator, ResultCount};
 use crate::graph::InMemoryGraph;
 use crate::rpq::{RpqError, RpqQuery};
-
-/// Persist outside every native timing interval, before marking a query done.
-fn append_query_result(
-    args: &BenchArgs,
-    query_index: usize,
-    loaded: &LoadedQuery,
-    algorithm: &str,
-    count: Option<usize>,
-    timing: &AlgoTiming,
-) -> Result<(), BenchError> {
-    let Some(path) = &args.results_jsonl else {
-        return Ok(());
-    };
-    let write = || -> std::io::Result<()> {
-        let row = serde_json::json!({
-            "query_index": query_index,
-            "query_id": loaded.id,
-            "query_text": loaded.text,
-            "algorithm": algorithm,
-            "optimizer": args.common.rpqmatrix_optimizer.to_string(),
-            "bench_mode": args.bench_mode.to_string(),
-            "result_count": count,
-            "timing": timing,
-            "samples": timing.samples,
-        });
-        let mut bytes = serde_json::to_vec(&row).map_err(std::io::Error::other)?;
-        bytes.push(b'\n');
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
-        file.write_all(&bytes)?;
-        file.sync_data()
-    };
-    write().map_err(|source| BenchError::ResultsIo {
-        path: path.clone(),
-        source,
-    })
-}
 
 /// Per-group criterion output destination.
 pub(crate) enum GroupOutput {
@@ -179,6 +139,10 @@ fn timing_stats(samples_ns: &[f64]) -> TimingStats {
     }
 }
 
+fn elapsed_ns(start: Instant) -> f64 {
+    start.elapsed().as_nanos() as f64
+}
+
 // The benchmark CLI runs samples sequentially in a dedicated process. A
 // blocked native kernel must be interruptible even if it never returns to Rust.
 #[cfg(unix)]
@@ -219,24 +183,33 @@ where
         let _ = black_box(evaluator.evaluate(query, graph)?);
     }
 
-    let runs = args.fixed_runs() as usize;
-    let mut total_samples = Vec::with_capacity(runs);
-    let mut prepare_samples = Vec::with_capacity(runs);
-    let mut ffi_samples = Vec::with_capacity(runs);
+    let mut total_samples = Vec::with_capacity(args.fixed_runs() as usize);
     let mut result_count = None;
-    for _ in 0..runs {
+    for _ in 0..args.fixed_runs() {
         #[cfg(unix)]
         let _alarm = timeout.map(SampleAlarm::start);
         let start = Instant::now();
-        let mut prepared = evaluator.prepare(query, graph)?;
-        let ready = Instant::now();
-        let result = black_box(prepared.execute()?);
-        let end = Instant::now();
-
-        total_samples.push((end - start).as_nanos() as f64);
-        prepare_samples.push((ready - start).as_nanos() as f64);
-        ffi_samples.push((end - ready).as_nanos() as f64);
+        let result = black_box(evaluator.evaluate(query, graph)?);
+        total_samples.push(elapsed_ns(start));
         result_count = Some(result.result_count().map_err(RpqError::Graph)?);
+    }
+
+    for _ in 0..args.fixed_warm_up_runs() {
+        #[cfg(unix)]
+        let _alarm = timeout.map(SampleAlarm::start);
+        let mut prepared = evaluator.prepare(query, graph)?;
+        let _ = black_box(prepared.execute()?);
+    }
+
+    let mut ffi_samples = Vec::with_capacity(args.fixed_runs() as usize);
+    for _ in 0..args.fixed_runs() {
+        #[cfg(unix)]
+        let _alarm = timeout.map(SampleAlarm::start);
+        let mut prepared = evaluator.prepare(query, graph)?;
+        let start = Instant::now();
+        let result = black_box(prepared.execute()?);
+        ffi_samples.push(elapsed_ns(start));
+        drop(result);
     }
 
     Ok((
@@ -245,7 +218,6 @@ where
             total: timing_stats(&total_samples),
             ffi_only: timing_stats(&ffi_samples),
             samples: Some(AlgoTimingSamples {
-                prepare_ns: prepare_samples,
                 total_ns: total_samples,
                 ffi_only_ns: ffi_samples,
             }),
@@ -314,7 +286,6 @@ where
 
         match bench_result {
             Ok(Ok((count, timing))) => {
-                append_query_result(args, idx, loaded, algo_name, count, &timing)?;
                 algorithms.insert(algo_name.to_string(), AlgoResult::ok(count, Some(timing)));
             }
             Ok(Err(e)) => return Err(e),
@@ -337,167 +308,4 @@ where
     }
 
     Ok(results)
-}
-
-#[cfg(test)]
-mod incremental_output_tests {
-    use super::*;
-    use crate::cli::args::{Cli, Commands};
-    use crate::rpq::{Endpoint, PathExpr};
-    use clap::Parser;
-
-    #[test]
-    fn fixed_runs_measure_both_phases_of_each_execution_once() {
-        use crate::graph::{GraphDecomposition, GraphError};
-        use std::cell::Cell;
-
-        #[derive(Default)]
-        struct Counter {
-            preparations: Cell<usize>,
-            executions: Cell<usize>,
-        }
-
-        impl Evaluator for &Counter {
-            type Query = RpqQuery;
-            type Result = Self;
-            type Error = RpqError;
-            type Prepared = Self;
-
-            fn prepare<G: GraphDecomposition>(
-                &self,
-                _: &RpqQuery,
-                _: &G,
-            ) -> Result<Self, RpqError> {
-                self.preparations.set(self.preparations.get() + 1);
-                Ok(self)
-            }
-        }
-
-        impl PreparedEvaluator for &Counter {
-            type Result = Self;
-            type Error = RpqError;
-
-            fn execute(&mut self) -> Result<Self, RpqError> {
-                self.executions.set(self.executions.get() + 1);
-                Ok(self)
-            }
-        }
-
-        impl ResultCount for &Counter {
-            fn result_count(&self) -> Result<usize, GraphError> {
-                Ok(1)
-            }
-        }
-
-        let cli = Cli::try_parse_from([
-            "pathrex",
-            "bench",
-            "-g",
-            "graph",
-            "-q",
-            "queries",
-            "-a",
-            "rpqmatrix",
-            "--warm-up-runs",
-            "2",
-            "--runs",
-            "3",
-        ])
-        .unwrap();
-        let Commands::Bench(args) = cli.command else {
-            panic!("expected bench");
-        };
-        let query = RpqQuery {
-            subject: Endpoint::Variable("x".into()),
-            path: PathExpr::Label("p".into()),
-            object: Endpoint::Variable("y".into()),
-        };
-        let counter = Counter::default();
-        let graph = crate::utils::build_graph(&[("a", "b", "p")]);
-        let (_, timing) = run_fixed_group(&args, &counter, &query, &graph).unwrap();
-        assert_eq!(counter.preparations.get(), 5);
-        assert_eq!(counter.executions.get(), 5);
-        let samples = timing.samples.unwrap();
-        assert_eq!(samples.total_ns.len(), 3);
-        for i in 0..3 {
-            assert_eq!(
-                samples.total_ns[i],
-                samples.prepare_ns[i] + samples.ffi_only_ns[i]
-            );
-        }
-    }
-
-    #[test]
-    fn incremental_results_keep_raw_samples_and_append_without_overwriting() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("results.jsonl");
-        let cli = Cli::try_parse_from([
-            "pathrex",
-            "bench",
-            "-g",
-            "graph",
-            "-q",
-            "queries",
-            "-a",
-            "rpqmatrix",
-            "--results-jsonl",
-            path.to_str().unwrap(),
-        ])
-        .unwrap();
-        let Commands::Bench(mut args) = cli.command else {
-            panic!("expected bench");
-        };
-        let loaded = LoadedQuery {
-            id: "q1".into(),
-            text: "?x <p> ?y".into(),
-            parsed: Ok(RpqQuery {
-                subject: Endpoint::Variable("x".into()),
-                path: PathExpr::Label("p".into()),
-                object: Endpoint::Variable("y".into()),
-            }),
-        };
-        let samples = vec![10.0, 20.0];
-        let timing = AlgoTiming {
-            total: timing_stats(&samples),
-            ffi_only: timing_stats(&samples),
-            samples: Some(AlgoTimingSamples {
-                prepare_ns: vec![0.0, 0.0],
-                total_ns: samples.clone(),
-                ffi_only_ns: samples,
-            }),
-        };
-        append_query_result(&args, 0, &loaded, "rpqmatrix", Some(3), &timing).unwrap();
-        append_query_result(&args, 1, &loaded, "rpqmatrix", Some(3), &timing).unwrap();
-        let content = std::fs::read_to_string(&path).unwrap();
-        let rows: Vec<serde_json::Value> = content
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(
-            rows[0]["samples"]["prepare_ns"],
-            serde_json::json!([0.0, 0.0])
-        );
-        assert_eq!(rows[0]["query_index"], 0);
-        assert_eq!(rows[1]["query_index"], 1);
-        assert_eq!(
-            rows[0]["samples"]["total_ns"],
-            serde_json::json!([10.0, 20.0])
-        );
-        assert_eq!(
-            rows[0]["samples"]["ffi_only_ns"],
-            serde_json::json!([10.0, 20.0])
-        );
-        args.results_jsonl = Some(
-            directory
-                .path()
-                .join("missing/output.jsonl")
-                .display()
-                .to_string(),
-        );
-        assert!(matches!(
-            append_query_result(&args, 2, &loaded, "rpqmatrix", Some(3), &timing),
-            Err(BenchError::ResultsIo { .. })
-        ));
-    }
 }

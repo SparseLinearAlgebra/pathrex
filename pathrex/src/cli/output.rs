@@ -66,7 +66,6 @@ pub struct AlgoTiming {
 
 #[derive(Debug, Serialize)]
 pub struct AlgoTimingSamples {
-    pub prepare_ns: Vec<f64>,
     pub total_ns: Vec<f64>,
     pub ffi_only_ns: Vec<f64>,
 }
@@ -179,7 +178,6 @@ pub struct QuerySamples<'a> {
 pub struct AlgoSamples<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result_count: Option<usize>,
-    pub prepare_ns: &'a [f64],
     pub total_ns: &'a [f64],
     pub ffi_only_ns: &'a [f64],
 }
@@ -201,7 +199,6 @@ impl<'a> BenchSamplesOutput<'a> {
                     algo.as_str(),
                     AlgoSamples {
                         result_count: result.result_count,
-                        prepare_ns: &samples.prepare_ns,
                         total_ns: &samples.total_ns,
                         ffi_only_ns: &samples.ffi_only_ns,
                     },
@@ -360,7 +357,6 @@ mod tests {
                                 iterations: 2,
                             },
                             samples: Some(AlgoTimingSamples {
-                                prepare_ns: vec![7.0, 15.0],
                                 total_ns: vec![10.0, 20.0],
                                 ffi_only_ns: vec![3.0, 5.0],
                             }),
@@ -377,10 +373,6 @@ mod tests {
         let samples_json = fs::read_to_string(samples_path).expect("read samples");
         let value: serde_json::Value = serde_json::from_str(&samples_json).expect("json");
 
-        assert_eq!(
-            value["results"][0]["algorithms"]["rpqmatrix"]["prepare_ns"][0],
-            7.0
-        );
         assert_eq!(
             value["results"][0]["algorithms"]["rpqmatrix"]["total_ns"][0],
             10.0

@@ -212,22 +212,15 @@ q1,?x <knows>/<likes>* ?y
 q2,?x (<a>|<b>)+ ?y
 ```
 
-## Incremental benchmark results
+## Fixed-run benchmark results
 
-`bench --results-jsonl samples.jsonl` appends one JSON record after each
-successfully completed query/algorithm group. Records include summary timings
-and paired samples in fixed-runs mode. Each measured run prepares the plan
-once and executes it once. In both JSONL and `.runs.json`, `total_ns[i]` equals
-`prepare_ns[i]` plus `ffi_only_ns[i]`. The latter covers the entire prepared
-execute call, including native result handling. Counting results and dropping
-the prepared plan happen outside the timer. Criterion still measures separate
-series. Writes and fsync
-occur outside measured intervals. The usual final JSON and `.runs.json` files
-are still produced.
+In fixed mode, `bench` runs two separate series per query and algorithm.
+Each series uses `--warm-up-runs` warmups followed by `--runs` measurements.
+The first measures the full evaluation (`total_ns`). The second prepares a
+fresh plan before each measurement and times only `execute` (`ffi_only_ns`).
 
-Completed records survive interruption of a later query. Samples from the
-currently executing query are written only when that group completes. This
-file is an append-only result log, separate from the completion checkpoint.
+After the benchmark finishes, `--output summary.json` writes the summary to
+`summary.json` and individual measurements to `summary.runs.json`.
 
 ## License
 

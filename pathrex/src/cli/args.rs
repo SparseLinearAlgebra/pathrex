@@ -96,10 +96,6 @@ pub struct BenchArgs {
     #[arg(short = 'o', long, default_value = "bench_results.json")]
     pub output: String,
 
-    /// Append each completed query's timings and raw samples to JSONL.
-    #[arg(long)]
-    pub results_jsonl: Option<String>,
-
     /// Optional checkpoint file path.
     #[arg(short = 'c', long)]
     pub checkpoint: Option<String>,
