@@ -96,6 +96,13 @@ checked-in bindings without regenerating them.
 - **Two RPQ evaluators** out of the box:
   - `nfarpq` —  runs `LAGraph_RegularPathQuery`.
   - `rpqmatrix` —  runs `LAGraph_RPQMatrix`.
+- **Native RPQMatrix closures**: `A*` is reflexive transitive closure; `A+` is
+  non-reflexive transitive closure, retaining pairs reachable through cycles.
+  The evaluator carries empty paths as an implicit identity alongside the
+  computed relation. Products include the contributions from either identity
+  operand; a full diagonal is added once if the output requires it. For example,
+  `A* B*` computes the positive components and adds the diagonal at the root,
+  while `A* D` with a vertex selector retains `D` directly.
 - **Multiple input formats**: MatrixMarket directories, CSV edge lists, and
   RDF (Turtle / N-Triples).
 - **SPARQL frontend**: parses `SELECT` queries with a single triple/property-path
@@ -176,7 +183,7 @@ Subcommands:
 | `-q`, `--queries <FILE>` | Queries file (see format below). |
 | `-a`, `--algo <nfarpq\|rpqmatrix>` | Algorithm(s). Repeat to run several. |
 | `-b`, `--base-iri [<IRI>]` | Optional `BASE <iri>` to prepend to each query. Bare `--base-iri` uses `http://example.org/`. |
-| `-p`, `--rpqmatrix-optimizer <NAME>` | RPQMatrix optimizer: `none`, `join`, `metaac`, `mnc`, `hybrid`, `pang-hybrid`, or `sampling`. |
+| `-p`, `--rpqmatrix-optimizer <NAME>` | RPQMatrix optimizer: `none` or `pang-hybrid`. |
 
 
 `query` adds `-o, --output <FILE>` to write JSON.
@@ -204,6 +211,16 @@ Example `queries.txt`:
 q1,?x <knows>/<likes>* ?y
 q2,?x (<a>|<b>)+ ?y
 ```
+
+## Fixed-run benchmark results
+
+In fixed mode, `bench` runs two separate series per query and algorithm.
+Each series uses `--warm-up-runs` warmups followed by `--runs` measurements.
+The first measures the full evaluation (`total_ns`). The second prepares a
+fresh plan before each measurement and times only `execute` (`ffi_only_ns`).
+
+After the benchmark finishes, `--output summary.json` writes the summary to
+`summary.json` and individual measurements to `summary.runs.json`.
 
 ## License
 

@@ -7,9 +7,7 @@ use pathrex::eval::ResultCount;
 use pathrex::formats::mm::MatrixMarket;
 use pathrex::graph::{Graph, GraphDecomposition, GraphError, InMemory, InMemoryGraph};
 use pathrex::lagraph_sys::{GrB_Index, GrB_Info, GrB_Matrix_extractElement_BOOL};
-use pathrex::rpq::rpqmatrix::OptimizationStrategy::{
-    Hybrid, Join, MetaAc, Mnc, PangHybrid, Sampling,
-};
+use pathrex::rpq::rpqmatrix::OptimizationStrategy::{NoOpt, PangHybrid};
 use pathrex::rpq::rpqmatrix::eval::RpqMatrixEvaluator;
 use pathrex::rpq::rpqmatrix::result::RpqMatrixResult;
 use pathrex::rpq::{Endpoint, PathExpr, PreparedRpq, RpqError, RpqEvaluator, RpqQuery};
@@ -72,7 +70,7 @@ fn load_expected_nnz(case_dir: &Path) -> Vec<u64> {
         .collect()
 }
 
-fn run_la_n_egg_case_with_evaluator(case_name: &str, evaluator: RpqMatrixEvaluator) {
+fn run_la_n_egg_case(case_name: &str) {
     let case_dir = Path::new(CASES_DIR).join(case_name);
     let queries = load_queries(&case_dir);
     let expected = load_expected_nnz(&case_dir);
@@ -83,28 +81,19 @@ fn run_la_n_egg_case_with_evaluator(case_name: &str, evaluator: RpqMatrixEvaluat
         "case '{case_name}': queries.txt and expected.txt have different line counts"
     );
 
-    let graph = &*LA_N_EGG_GRAPH;
-
-    for (i, (query, expected_nnz)) in queries.iter().zip(expected.iter()).enumerate() {
-        let result = evaluator.evaluate(query, graph).unwrap_or_else(|e| {
-            panic!("case '{case_name}' query #{i} evaluation failed: {e}\n  query: {query:?}")
-        });
-
-        assert_eq!(
-            result.nnz,
-            *expected_nnz,
-            "case '{case_name}' query #{i} nnz mismatch\n  query:    {query:?}\n  expected: {expected_nnz}\n  actual:   {nnz}",
-            nnz = result.nnz,
-        );
+    assert!(!queries.is_empty(), "empty case: {case_name}");
+    for strategy in [NoOpt, PangHybrid] {
+        let evaluator = RpqMatrixEvaluator::optimized(strategy);
+        for (i, (query, expected_nnz)) in queries.iter().zip(&expected).enumerate() {
+            let result = evaluator
+                .evaluate(query, &*LA_N_EGG_GRAPH)
+                .unwrap_or_else(|e| panic!("{case_name} {strategy:?} query #{i}: {query:?}: {e}"));
+            assert_eq!(
+                result.nnz, *expected_nnz,
+                "{case_name} {strategy:?} query #{i}: {query:?}"
+            );
+        }
     }
-}
-
-fn run_la_n_egg_case(case_name: &str) {
-    run_la_n_egg_case_with_evaluator(case_name, RpqMatrixEvaluator::default());
-}
-
-fn run_la_n_egg_case_join(case_name: &str) {
-    run_la_n_egg_case_with_evaluator(case_name, RpqMatrixEvaluator::optimized(Join));
 }
 
 fn label(s: &str) -> PathExpr {
@@ -131,33 +120,111 @@ fn matrix_entry_set(result: &RpqMatrixResult, row: GrB_Index, col: GrB_Index) ->
     unsafe {
         let mut x = false;
         let info = GrB_Matrix_extractElement_BOOL(&mut x, result.matrix.inner, row, col);
-        info == GrB_Info::GrB_SUCCESS && x
+        match info {
+            GrB_Info::GrB_SUCCESS => x,
+            GrB_Info::GrB_NO_VALUE => false,
+            other => panic!("cannot read ({row}, {col}): {other:?}"),
+        }
     }
 }
 
-// TODO: made it reusable for different optimizers
-fn evaluate_default_and_join(
-    graph: &InMemoryGraph,
-    query: &RpqQuery,
-) -> (RpqMatrixResult, RpqMatrixResult) {
-    let default_result = RpqMatrixEvaluator::default()
-        .evaluate(query, graph)
-        .expect("default evaluator should succeed");
-    let optimized_result = RpqMatrixEvaluator::optimized(Join)
-        .evaluate(query, graph)
-        .expect("join optimizer should succeed");
+fn assert_query_pairs(graph: &InMemoryGraph, query: &RpqQuery, pairs: &[(&str, &str)]) {
+    let targets: std::collections::HashSet<_> = pairs.iter().map(|&(_, to)| to).collect();
+    for strategy in [NoOpt, PangHybrid] {
+        let result = RpqMatrixEvaluator::optimized(strategy)
+            .evaluate(query, graph)
+            .unwrap();
+        assert_eq!(result.nnz, pairs.len() as u64, "{strategy:?}: {query:?}");
+        assert_eq!(
+            result.result_count().unwrap(),
+            targets.len(),
+            "{strategy:?}: {query:?}"
+        );
+        for &(from, to) in pairs {
+            let row = graph.get_node_id(from).unwrap() as GrB_Index;
+            let col = graph.get_node_id(to).unwrap() as GrB_Index;
+            assert!(
+                matrix_entry_set(&result, row, col),
+                "{strategy:?}: {query:?}: {from} -> {to}"
+            );
+        }
+    }
+}
 
-    assert_eq!(
-        default_result.nnz, optimized_result.nnz,
-        "optimized evaluator should preserve result nnz"
-    );
-    assert_eq!(
-        default_result.result_count().expect("default count"),
-        optimized_result.result_count().expect("optimized count"),
-        "optimized evaluator should preserve result count"
-    );
+#[test]
+fn directed_plus_requires_a_first_step_at_either_endpoint() {
+    let graph = build_graph(&[("a", "b", "p"), ("b", "c", "p"), ("d", "d", "p")]);
+    for (subject, object, pairs) in [
+        (named_ep("a"), var("y"), &[("a", "b"), ("a", "c")][..]),
+        (var("x"), named_ep("c"), &[("a", "c"), ("b", "c")][..]),
+        (named_ep("c"), var("y"), &[][..]),
+        (var("x"), named_ep("a"), &[][..]),
+        (named_ep("d"), var("y"), &[("d", "d")][..]),
+        (var("x"), named_ep("d"), &[("d", "d")][..]),
+    ] {
+        let query = rq(subject, PathExpr::OneOrMore(Box::new(label("p"))), object);
+        assert_query_pairs(&graph, &query, pairs);
+    }
+}
 
-    (default_result, optimized_result)
+#[test]
+fn nested_star_sequence_rewrites_preserve_pairs_and_fixed_endpoints() {
+    for edges in [
+        vec![("0", "1", "b"), ("1", "2", "a"), ("3", "3", "unused")],
+        vec![
+            ("0", "1", "b"),
+            ("1", "2", "a"),
+            ("2", "0", "a"),
+            ("1", "1", "b"),
+            ("3", "3", "unused"),
+        ],
+    ] {
+        let graph = build_graph(&edges);
+        let sequence = PathExpr::Sequence(
+            Box::new(PathExpr::ZeroOrMore(Box::new(label("a")))),
+            Box::new(PathExpr::ZeroOrMore(Box::new(label("b")))),
+        );
+        let normalized = PathExpr::ZeroOrMore(Box::new(PathExpr::Alternative(
+            Box::new(label("a")),
+            Box::new(label("b")),
+        )));
+        for path in [
+            PathExpr::ZeroOrMore(Box::new(sequence.clone())),
+            PathExpr::OneOrMore(Box::new(sequence)),
+        ] {
+            for (subject, object) in [
+                (var("x"), var("y")),
+                (named_ep("0"), var("y")),
+                (var("x"), named_ep("2")),
+                (named_ep("0"), named_ep("2")),
+                (named_ep("3"), named_ep("3")),
+                (named_ep("3"), named_ep("2")),
+            ] {
+                let query = rq(subject.clone(), path.clone(), object.clone());
+                let expected = RpqMatrixEvaluator::unoptimized()
+                    .evaluate(&query, &graph)
+                    .unwrap();
+                let normalized_result = RpqMatrixEvaluator::unoptimized()
+                    .evaluate(&rq(subject, normalized.clone(), object), &graph)
+                    .unwrap();
+                let optimized = RpqMatrixEvaluator::optimized(PangHybrid)
+                    .evaluate(&query, &graph)
+                    .unwrap();
+                for actual in [&normalized_result, &optimized] {
+                    assert_eq!(actual.nnz, expected.nnz, "{query:?}");
+                    for row in 0..graph.num_nodes() as GrB_Index {
+                        for col in 0..graph.num_nodes() as GrB_Index {
+                            assert_eq!(
+                                matrix_entry_set(actual, row, col),
+                                matrix_entry_set(&expected, row, col),
+                                "{query:?}, pair ({row}, {col})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Graph: A --knows--> B --knows--> C
@@ -194,58 +261,27 @@ fn test_single_label_named_source() {
     );
 }
 
-/// Graph: A --knows--> B --likes--> C
-/// Query: ?x <knows>/<likes> ?y  (two-hop sequence)
 #[test]
-fn test_sequence_path() {
-    let graph = build_graph(&[("A", "B", "knows"), ("B", "C", "likes")]);
+fn prepared_sequence_matches_direct_evaluation_on_reuse() {
+    let graph = build_graph(&[("A", "B", "p"), ("B", "C", "q")]);
+    let query = rq(
+        var("x"),
+        PathExpr::Sequence(Box::new(label("p")), Box::new(label("q"))),
+        var("y"),
+    );
     let evaluator = RpqMatrixEvaluator::default();
-
-    let path = PathExpr::Sequence(Box::new(label("knows")), Box::new(label("likes")));
-
-    let result = evaluator
-        .evaluate(&rq(var("x"), path, var("y")), &graph)
-        .expect("evaluate should succeed");
-
-    assert_eq!(result.nnz, 1);
-}
-
-#[test]
-fn prepared_rpqmatrix_execution_matches_evaluate() {
-    let graph = build_graph(&[("A", "B", "p"), ("B", "C", "q")]);
-    let query = rq(
-        var("x"),
-        PathExpr::Sequence(Box::new(label("p")), Box::new(label("q"))),
-        var("y"),
-    );
-
-    let direct = RpqMatrixEvaluator::default()
-        .evaluate(&query, &graph)
-        .expect("direct");
-    let mut prepared = RpqMatrixEvaluator::default()
-        .prepare(&query, &graph)
-        .expect("prepare");
-    let prepared_result = prepared.execute().expect("execute");
-
-    assert_eq!(prepared_result.nnz, direct.nnz);
-}
-
-#[test]
-fn prepared_rpqmatrix_execution_can_run_twice() {
-    let graph = build_graph(&[("A", "B", "p"), ("B", "C", "q")]);
-    let query = rq(
-        var("x"),
-        PathExpr::Sequence(Box::new(label("p")), Box::new(label("q"))),
-        var("y"),
-    );
-
-    let mut prepared = RpqMatrixEvaluator::default()
-        .prepare(&query, &graph)
-        .expect("prepare");
-    let first = prepared.execute().expect("first");
-    let second = prepared.execute().expect("second");
-
-    assert_eq!(first.nnz, second.nnz);
+    let direct = evaluator.evaluate(&query, &graph).unwrap();
+    assert_eq!(direct.nnz, 1);
+    let mut prepared = evaluator.prepare(&query, &graph).unwrap();
+    for _ in 0..2 {
+        let result = prepared.execute().unwrap();
+        assert_eq!(result.nnz, direct.nnz);
+        assert!(matrix_entry_set(
+            &result,
+            graph.get_node_id("A").unwrap() as GrB_Index,
+            graph.get_node_id("C").unwrap() as GrB_Index
+        ));
+    }
 }
 
 /// Graph: A --knows--> B --likes--> C
@@ -475,39 +511,6 @@ fn test_cycle_graph_star() {
     );
 }
 
-/// Graph: A --knows--> B --likes--> C --knows--> D
-/// Query: <A> <knows>/<likes>*/<knows> ?y  → A→D, nnz=1
-#[test]
-fn test_complex_path() {
-    let graph = build_graph(&[
-        ("A", "B", "knows"),
-        ("B", "C", "likes"),
-        ("C", "D", "knows"),
-    ]);
-    let evaluator = RpqMatrixEvaluator::default();
-
-    // knows / likes* / knows
-    let path = PathExpr::Sequence(
-        Box::new(PathExpr::Sequence(
-            Box::new(label("knows")),
-            Box::new(PathExpr::ZeroOrMore(Box::new(label("likes")))),
-        )),
-        Box::new(label("knows")),
-    );
-
-    let result = evaluator
-        .evaluate(&rq(named_ep("A"), path, var("y")), &graph)
-        .expect("evaluate should succeed");
-
-    assert_eq!(result.nnz, 1, "only A→D should be in result");
-    let a_id = graph.get_node_id("A").expect("A should exist") as GrB_Index;
-    let d_id = graph.get_node_id("D").expect("D should exist") as GrB_Index;
-    assert!(
-        matrix_entry_set(&result, a_id, d_id),
-        "D should be reachable via knows/likes*/knows"
-    );
-}
-
 #[test]
 fn test_no_matching_path() {
     let graph = build_graph(&[("A", "B", "knows")]);
@@ -539,79 +542,58 @@ fn test_la_n_egg_con_any() {
 }
 
 #[test]
-fn test_la_n_egg_any_any_join_optimizer() {
-    run_la_n_egg_case_join("any-any");
+fn pang_hybrid_preserves_fixed_endpoints() {
+    let graph = build_graph(&[
+        ("A", "B", "p"),
+        ("B", "C", "p"),
+        ("B", "C", "q"),
+        ("A", "D", "q"),
+    ]);
+    let sequence = PathExpr::Sequence(Box::new(label("p")), Box::new(label("q")));
+    let star = PathExpr::ZeroOrMore(Box::new(label("p")));
+    assert_query_pairs(
+        &graph,
+        &rq(named_ep("A"), sequence, var("y")),
+        &[("A", "C")],
+    );
+    assert_query_pairs(
+        &graph,
+        &rq(named_ep("A"), star.clone(), var("y")),
+        &[("A", "A"), ("A", "B"), ("A", "C")],
+    );
+    assert_query_pairs(
+        &graph,
+        &rq(var("x"), star, named_ep("C")),
+        &[("A", "C"), ("B", "C"), ("C", "C")],
+    );
 }
 
 #[test]
-fn test_la_n_egg_any_con_join_optimizer() {
-    run_la_n_egg_case_join("con-any");
-}
-
-#[test]
-fn test_la_n_egg_cases_with_core_optimizers() {
-    for optimizer in [MetaAc, Mnc, Hybrid] {
-        let evaluator = RpqMatrixEvaluator::optimized(optimizer);
-        for case in ["any-any", "any-con", "con-any"] {
-            run_la_n_egg_case_with_evaluator(case, evaluator.clone());
-        }
-    }
-}
-
-#[test]
-fn test_la_n_egg_cases_with_restored_optimizers() {
-    for optimizer in [PangHybrid, Sampling] {
-        let evaluator = RpqMatrixEvaluator::optimized(optimizer);
-        for case in ["any-any", "any-con", "con-any"] {
-            run_la_n_egg_case_with_evaluator(case, evaluator.clone());
-        }
-    }
-}
-
-#[test]
-fn test_join_optimizer_give_same_result_unoptimized_way_1() {
+fn pang_hybrid_preserves_zero_and_multiple_hops_before_a_label() {
     let graph = build_graph(&[
         ("A", "B", "knows"),
         ("B", "C", "knows"),
         ("C", "D", "likes"),
         ("A", "E", "likes"),
     ]);
-
-    // knows* / likes can be rewritten to LStar.
     let path = PathExpr::Sequence(
         Box::new(PathExpr::ZeroOrMore(Box::new(label("knows")))),
         Box::new(label("likes")),
     );
-    let query = rq(named_ep("A"), path, var("y"));
-
-    let (default_result, optimized_result) = evaluate_default_and_join(&graph, &query);
-    assert_eq!(default_result.nnz, 2);
-
-    let a_id = graph.get_node_id("A").expect("A should exist") as GrB_Index;
-    let d_id = graph.get_node_id("D").expect("D should exist") as GrB_Index;
-    let e_id = graph.get_node_id("E").expect("E should exist") as GrB_Index;
-
-    for result in [&default_result, &optimized_result] {
-        assert!(
-            matrix_entry_set(result, a_id, d_id),
-            "D should be reachable via knows*/likes"
-        );
-        assert!(
-            matrix_entry_set(result, a_id, e_id),
-            "E should be reachable via zero knows hops then likes"
-        );
-    }
+    assert_query_pairs(
+        &graph,
+        &rq(named_ep("A"), path, var("y")),
+        &[("A", "D"), ("A", "E")],
+    );
 }
 
 #[test]
-fn test_join_optimizer_give_same_result_unoptimized_way_2() {
+fn pang_hybrid_preserves_closure_between_two_labels() {
     let graph = build_graph(&[
         ("A", "B", "knows"),
         ("B", "C", "likes"),
         ("C", "D", "knows"),
     ]);
-
-    // knows / likes* / knows
     let path = PathExpr::Sequence(
         Box::new(PathExpr::Sequence(
             Box::new(label("knows")),
@@ -619,32 +601,16 @@ fn test_join_optimizer_give_same_result_unoptimized_way_2() {
         )),
         Box::new(label("knows")),
     );
-
-    let query = rq(named_ep("A"), path, var("y"));
-    let (default_result, optimized_result) = evaluate_default_and_join(&graph, &query);
-
-    assert_eq!(default_result.nnz, 1);
-    let a_id = graph.get_node_id("A").expect("A should exist") as GrB_Index;
-    let d_id = graph.get_node_id("D").expect("D should exist") as GrB_Index;
-    assert!(
-        matrix_entry_set(&default_result, a_id, d_id),
-        "D should be reachable via knows/likes*/knows"
-    );
-    assert!(
-        matrix_entry_set(&optimized_result, a_id, d_id),
-        "D should be reachable via knows/likes*/knows"
-    );
+    assert_query_pairs(&graph, &rq(named_ep("A"), path, var("y")), &[("A", "D")]);
 }
 
 #[test]
-fn test_join_optimizer_give_same_result_unoptimized_way_3() {
+fn pang_hybrid_preserves_both_branches_of_an_alternative() {
     let graph = build_graph(&[
         ("A", "B", "knows"),
         ("B", "C", "likes"),
         ("B", "D", "hates"),
     ]);
-
-    // knows / (likes | hates) can be rewritten by distributivity rules.
     let path = PathExpr::Sequence(
         Box::new(label("knows")),
         Box::new(PathExpr::Alternative(
@@ -652,23 +618,36 @@ fn test_join_optimizer_give_same_result_unoptimized_way_3() {
             Box::new(label("hates")),
         )),
     );
-    let query = rq(named_ep("A"), path, var("y"));
+    assert_query_pairs(
+        &graph,
+        &rq(named_ep("A"), path, var("y")),
+        &[("A", "C"), ("A", "D")],
+    );
+}
 
-    let (default_result, optimized_result) = evaluate_default_and_join(&graph, &query);
-    assert_eq!(default_result.nnz, 2);
-
-    let a_id = graph.get_node_id("A").expect("A should exist") as GrB_Index;
-    let c_id = graph.get_node_id("C").expect("C should exist") as GrB_Index;
-    let d_id = graph.get_node_id("D").expect("D should exist") as GrB_Index;
-
-    for result in [&default_result, &optimized_result] {
-        assert!(
-            matrix_entry_set(result, a_id, c_id),
-            "C should be reachable via knows/likes"
-        );
-        assert!(
-            matrix_entry_set(result, a_id, d_id),
-            "D should be reachable via knows/hates"
-        );
+#[test]
+fn results_outlive_reuse_plan_and_graph() {
+    for path in [
+        label("a"),
+        PathExpr::OneOrMore(Box::new(label("a"))),
+        PathExpr::ZeroOrMore(Box::new(label("a"))),
+    ] {
+        let (first, row, col) = {
+            let graph = build_graph(&[("x", "y", "a"), ("y", "z", "a")]);
+            let query = rq(var("s"), path, var("t"));
+            let mut plan = RpqMatrixEvaluator::default()
+                .prepare(&query, &graph)
+                .unwrap();
+            let first = plan.execute().unwrap();
+            let second = plan.execute().unwrap();
+            assert_ne!(first.matrix.inner, second.matrix.inner);
+            assert_eq!(first.nnz, second.nnz);
+            (
+                first,
+                graph.get_node_id("x").unwrap() as GrB_Index,
+                graph.get_node_id("y").unwrap() as GrB_Index,
+            )
+        };
+        assert!(matrix_entry_set(&first, row, col));
     }
 }

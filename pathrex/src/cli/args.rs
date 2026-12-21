@@ -240,22 +240,10 @@ impl std::fmt::Display for GraphFormat {
 #[value(rename_all = "lowercase")]
 #[serde(rename_all = "lowercase")]
 pub enum RpqMatrixOptimizer {
-    /// Optimizer based on join of source matrices.
-    Join,
-    /// MetaAC independence estimator.
-    #[value(name = "metaac")]
-    MetaAc,
-    /// Matrix nonzero count estimator.
-    Mnc,
-    /// Join work model with MetaAC result estimates.
-    Hybrid,
     /// Size-based Join estimates with Pang-inspired closures.
     #[value(name = "pang-hybrid")]
     #[serde(rename = "pang-hybrid")]
     PangHybrid,
-    /// GraphBLAS induced-subgraph sampling estimator for composed expressions.
-    #[value(name = "sampling")]
-    Sampling,
     /// Without any optimizations.
     #[default]
     None,
@@ -264,12 +252,7 @@ pub enum RpqMatrixOptimizer {
 impl std::fmt::Display for RpqMatrixOptimizer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RpqMatrixOptimizer::Join => write!(f, "join"),
-            RpqMatrixOptimizer::MetaAc => write!(f, "metaac"),
-            RpqMatrixOptimizer::Mnc => write!(f, "mnc"),
-            RpqMatrixOptimizer::Hybrid => write!(f, "hybrid"),
             RpqMatrixOptimizer::PangHybrid => write!(f, "pang-hybrid"),
-            RpqMatrixOptimizer::Sampling => write!(f, "sampling"),
             RpqMatrixOptimizer::None => write!(f, "none"),
         }
     }
@@ -279,12 +262,7 @@ impl From<RpqMatrixOptimizer> for OptimizationStrategy {
     fn from(value: RpqMatrixOptimizer) -> Self {
         match value {
             RpqMatrixOptimizer::None => OptimizationStrategy::NoOpt,
-            RpqMatrixOptimizer::Join => OptimizationStrategy::Join,
-            RpqMatrixOptimizer::MetaAc => OptimizationStrategy::MetaAc,
-            RpqMatrixOptimizer::Mnc => OptimizationStrategy::Mnc,
-            RpqMatrixOptimizer::Hybrid => OptimizationStrategy::Hybrid,
             RpqMatrixOptimizer::PangHybrid => OptimizationStrategy::PangHybrid,
-            RpqMatrixOptimizer::Sampling => OptimizationStrategy::Sampling,
         }
     }
 }
@@ -370,50 +348,33 @@ mod tests {
     }
 
     #[test]
-    fn new_optimizer_names_are_the_only_supported_names() {
-        for (name, expected) in [
-            ("pang-hybrid", RpqMatrixOptimizer::PangHybrid),
-            ("sampling", RpqMatrixOptimizer::Sampling),
-        ] {
-            let cli = Cli::parse_from([
+    fn bench_parses_rpqmatrix_optimizer() {
+        let parse = |name| {
+            Cli::try_parse_from([
                 "pathrex",
                 "bench",
-                "--graph",
+                "-g",
                 "graph",
-                "--queries",
+                "-q",
                 "queries",
-                "--algo",
+                "-a",
                 "rpqmatrix",
                 "--rpqmatrix-optimizer",
                 name,
-            ]);
-            let Commands::Bench(args) = cli.command else {
+            ])
+        };
+        for (name, expected) in [
+            ("pang-hybrid", RpqMatrixOptimizer::PangHybrid),
+            ("none", RpqMatrixOptimizer::None),
+        ] {
+            let Commands::Bench(args) = parse(name).unwrap().command else {
                 panic!("expected bench command")
             };
             assert_eq!(args.common.rpqmatrix_optimizer, expected);
         }
-        for name in [
-            "rpq-static",
-            "row-sampling",
-            "hybrid-static-star",
-            "hybrid-sampled-star",
-            "sampling-hybrid",
-        ] {
-            assert!(
-                Cli::try_parse_from([
-                    "pathrex",
-                    "bench",
-                    "--graph",
-                    "graph",
-                    "--queries",
-                    "queries",
-                    "--algo",
-                    "rpqmatrix",
-                    "--rpqmatrix-optimizer",
-                    name,
-                ])
-                .is_err()
-            );
-        }
+        assert_eq!(
+            parse("unknown").unwrap_err().kind(),
+            clap::error::ErrorKind::InvalidValue
+        );
     }
 }

@@ -35,8 +35,6 @@ RPQ_bench repository.
 │   │   │       ├── plan.rs       # RpqPlan language and rewrite rules
 │   │   │       ├── optimize.rs   # Strategy selection, EGraphOptimizer, extraction
 │   │   │       ├── cost.rs       # Cost models
-│   │   │       ├── sampling.rs   # Induced-subgraph sampling
-│   │   │       ├── stats.rs      # Count-vector statistics
 │   │   │       └── result.rs     # PreparedRpqMatrix and execution results
 │   │   ├── sparql/mod.rs         # SPARQL to RpqQuery
 │   │   ├── formats/              # CSV, MatrixMarket, RDF sources
@@ -175,9 +173,7 @@ into a single graph.
 
 The MatrixMarket loader populates both CSR and CSC matrix stores, along with
 `GraphMetadata` containing a `MatrixMetadata` per label: dimension, nonzero
-count, and numbers of nonempty rows and columns. `MatrixStatsMode::Basic`
-adds row/column count vectors; `Extended` also adds the MNC singleton-related
-vectors. The CLI requests `Extended` for MNC and `None` for other strategies.
+count, and numbers of nonempty rows and columns.
 CSV/RDF loading does not populate these cached statistics or a separate CSC store;
 consumers use matrix/statistics fallbacks when needed.
 
@@ -365,7 +361,8 @@ former `rpqmatrix.rs` file. Its pipeline is:
 2. [`query_to_expr`](pathrex/src/rpq/rpqmatrix/expr.rs) builds a
    `RecExpr<RpqPlan>`. A label is a Boolean adjacency matrix; sequence is
    Boolean multiplication; alternative is union; star is reflexive transitive
-   closure. One-or-more is translated to a sequence with star.
+   closure. One-or-more is represented by a distinct `Plus` node and native
+   non-reflexive transitive-closure operation; it is not lowered to a sequence with star.
    Zero-or-one is currently rejected by RPQMatrix.
 3. [`EGraphOptimizer`](pathrex/src/rpq/rpqmatrix/optimize.rs) implements the
    internal `RpqOptimizer` interface. Except for `NoOpt`, it expands equivalent
@@ -378,8 +375,9 @@ former `rpqmatrix.rs` file. Its pipeline is:
    selected expression into a flat `Vec<RPQMatrixPlan>`, borrowing graph matrices
    and creating owned endpoint-selector matrices.
 5. [`PreparedRpqMatrix::execute`](pathrex/src/rpq/rpqmatrix/result.rs) calls
-   `LAGraph_RPQMatrix`, duplicates the result matrix and releases temporary plan
-   results. It can be called repeatedly without rerunning optimization.
+   `LAGraph_RPQMatrix`, takes ownership of computed results and releases
+   temporary plan matrices. It copies a borrowed label or selector when it
+   is the root. The prepared plan can be reused without rerunning optimization.
 
 **Fixed endpoints are supported and filter the result.** For a path relation
 `R`, a named vertex `v` is represented by a diagonal selector `D_v` with a
@@ -404,16 +402,12 @@ relation matrix and its pair count `nnz`. Its `ResultCount` implementation
 reports the number of distinct reachable targets (nonempty columns), not the
 pair count.
 
-The implemented CLI strategies are `none`, `join`, `metaac`, `mnc`,
-`hybrid`, `pang-hybrid`, and `sampling`. `RandomOpt`, `Simple`, and
-`Wander` remain unsupported internal enum variants. Sampling evaluates
-induced-subgraph matrices for estimates; the final selected plan executes on
-the full graph.
+The CLI supports `none` and `pang-hybrid`. The public Rust enum also retains
+`RandomOpt`, `Simple`, and `Wander`, which return an unsupported-strategy error.
+The selected plan executes on the full graph.
 
-Fixed-object and fixed-subject/object behavior is covered by
-[`pathrex/tests/rpqmatrix_tests.rs`](pathrex/tests/rpqmatrix_tests.rs);
-[`eval.rs`](pathrex/src/rpq/rpqmatrix/eval.rs) also tests optimized fixed-endpoint
-queries.
+[`pathrex/tests/rpqmatrix_tests.rs`](pathrex/tests/rpqmatrix_tests.rs) checks
+fixed endpoints and runs the three Matrix Market query sets with both strategies.
 
 ### CLI dispatch (`pathrex/src/cli/dispatch.rs`)
 
@@ -473,7 +467,7 @@ A convenience function is also provided:
   `RpqError::Graph` variant, enabling `?` propagation in evaluators.
 - Raw FFI declarations live in `pathrex-sys`. Native calls also occur in the graph
   wrappers, the in-memory loader, NFA evaluation, and RPQMatrix expression,
-  statistics, sampling, and execution modules. Resource ownership and cleanup
+  cost and execution modules. Resource ownership and cleanup
   must be explicit; prefer the existing RAII wrappers.
 - `unsafe impl Send + Sync` is provided for `LagraphGraph`,
   `GraphblasVector`, and `GraphblasMatrix` because GraphBLAS handles are thread-safe after init.
@@ -500,7 +494,7 @@ Focused regression checks for fixed endpoints:
 
 ```bash
 cargo test -p pathrex --features bench --test rpqmatrix_tests test_bound
-cargo test -p pathrex --features bench optimizers_preserve_results
+cargo test -p pathrex --features bench --test rpqmatrix_tests pang_hybrid_preserves_fixed_endpoints
 ```
 
 Use `--locked` when reproducing a previously resolved build.

@@ -39,7 +39,7 @@ impl ResultCount for RpqMatrixResult {
 
 pub struct PreparedRpqMatrix {
     pub(super) plans: Vec<RPQMatrixPlan>,
-    pub(super) owned_matrices: Vec<GrB_Matrix>,
+    pub(super) _owned_matrices: Vec<GraphblasMatrix>,
     pub(super) storage: MatrixStorage,
 }
 
@@ -53,29 +53,29 @@ impl PreparedEvaluator for PreparedRpqMatrix {
         let root_ptr = unsafe { self.plans.as_mut_ptr().add(self.plans.len() - 1) };
 
         let mut nnz: GrB_Index = 0;
-        unsafe { la_ok!(LAGraph_RPQMatrix(&mut nnz, root_ptr))? };
-
-        let mut matrix_inner: GrB_Matrix = null_mut();
-        unsafe { grb_ok!(GrB_Matrix_dup(&mut matrix_inner, (*root_ptr).res_mat))? };
-        let matrix = GraphblasMatrix {
-            inner: matrix_inner,
+        let result = unsafe {
+            la_ok!(LAGraph_RPQMatrix(&mut nnz, root_ptr)).and_then(|()| {
+                // A label or selector borrows its matrix. Every other operation
+                // owns the result and can transfer it out of the plan.
+                let root = &mut *root_ptr;
+                let inner = if root.res_mat == root.mat {
+                    let mut duplicate = null_mut();
+                    grb_ok!(GrB_Matrix_dup(&mut duplicate, root.res_mat))?;
+                    duplicate
+                } else {
+                    std::mem::replace(&mut root.res_mat, null_mut())
+                };
+                Ok(GraphblasMatrix { inner })
+            })
         };
-
-        unsafe { grb_ok!(LAGraph_DestroyRpqMatrixPlan(root_ptr))? };
+        // Clear partial core matrices as well, so a failed solve can be retried.
+        let cleanup = unsafe { grb_ok!(LAGraph_DestroyRpqMatrixPlan(root_ptr)) };
+        let matrix = result?;
+        cleanup?;
 
         Ok(RpqMatrixResult {
             nnz: nnz as u64,
             matrix,
         })
-    }
-}
-
-impl Drop for PreparedRpqMatrix {
-    fn drop(&mut self) {
-        for mat in &mut self.owned_matrices {
-            unsafe {
-                LAGraph_RPQMatrix_Free(mat);
-            }
-        }
     }
 }

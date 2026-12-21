@@ -1,12 +1,12 @@
 use super::expr::{materialize_with_storage, query_to_expr};
 use super::optimize::{EGraphOptimizer, OptimizationStrategy, RpqOptimizer};
 use super::result::{PreparedRpqMatrix, RpqMatrixResult};
-/// RPQ evaluator backed by `LAGraph_RPQMatrix`.
 use crate::eval::Evaluator;
 use crate::graph::{GraphDecomposition, MatrixStorage, set_global_matrix_storage_hint};
 use crate::rpq::{Endpoint, RpqError, RpqQuery};
 use std::sync::Arc;
 
+/// RPQ evaluator backed by `LAGraph_RPQMatrix`.
 #[derive(Clone)]
 pub struct RpqMatrixEvaluator {
     optimizer: Arc<EGraphOptimizer>,
@@ -57,7 +57,7 @@ impl Evaluator for RpqMatrixEvaluator {
 
         Ok(PreparedRpqMatrix {
             plans,
-            owned_matrices,
+            _owned_matrices: owned_matrices,
             storage,
         })
     }
@@ -66,51 +66,39 @@ impl Evaluator for RpqMatrixEvaluator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::formats::MatrixMarket;
-    use crate::graph::{Graph, InMemory, MatrixStatsMode};
     use crate::rpq::{Endpoint, PathExpr, RpqQuery};
     use crate::utils::build_graph;
 
     #[test]
-    fn optimizer_specific_matrix_statistics_preserve_results() {
-        let query = RpqQuery {
-            subject: Endpoint::Variable("x".into()),
-            path: PathExpr::ZeroOrMore(Box::new(PathExpr::Label("knows".into()))),
-            object: Endpoint::Variable("y".into()),
-        };
-        for (mode, optimizer) in [
-            (MatrixStatsMode::None, OptimizationStrategy::PangHybrid),
-            (MatrixStatsMode::None, OptimizationStrategy::Sampling),
-            (MatrixStatsMode::Extended, OptimizationStrategy::Mnc),
-        ] {
-            let graph = Graph::<InMemory>::try_from(
-                MatrixMarket::from_dir("tests/testdata/mm_small").with_matrix_stats(mode),
-            )
-            .unwrap();
-            let expected = RpqMatrixEvaluator::unoptimized()
-                .evaluate(&query, &graph)
-                .unwrap()
-                .nnz;
-            let actual = RpqMatrixEvaluator::optimized(optimizer)
-                .evaluate(&query, &graph)
-                .unwrap()
-                .nnz;
-            assert_eq!(actual, expected, "{optimizer:?}");
-        }
-    }
+    fn pang_hybrid_prepares_directed_plus_for_bound_endpoints() {
+        use crate::lagraph_sys::RPQMatrixOp::{RPQ_MATRIX_OP_KLEENE_L, RPQ_MATRIX_OP_KLEENE_R};
+        use Endpoint::{Named, Variable};
 
-    #[test]
-    fn evaluate_single_edge_nnz() {
-        let graph = build_graph(&[("A", "B", "p")]);
-        let q = RpqQuery {
-            subject: Endpoint::Variable("x".into()),
-            path: PathExpr::Label("p".into()),
-            object: Endpoint::Variable("y".into()),
-        };
-        let result = RpqMatrixEvaluator::default()
-            .evaluate(&q, &graph)
-            .expect("evaluate");
-        assert_eq!(result.nnz, 1);
+        let graph = build_graph(&[("a", "b", "p"), ("b", "c", "p"), ("d", "d", "p")]);
+        let evaluator = RpqMatrixEvaluator::optimized(OptimizationStrategy::PangHybrid);
+        for (subject, object, storage, op) in [
+            (
+                Named("a".into()),
+                Variable("y".into()),
+                MatrixStorage::Csr,
+                RPQ_MATRIX_OP_KLEENE_R,
+            ),
+            (
+                Variable("x".into()),
+                Named("c".into()),
+                MatrixStorage::Csc,
+                RPQ_MATRIX_OP_KLEENE_L,
+            ),
+        ] {
+            let query = RpqQuery {
+                subject,
+                path: PathExpr::OneOrMore(Box::new(PathExpr::Label("p".into()))),
+                object,
+            };
+            let prepared = evaluator.prepare(&query, &graph).unwrap();
+            assert_eq!(prepared.storage, storage);
+            assert_eq!(prepared.plans.last().unwrap().op, op);
+        }
     }
 
     #[test]
@@ -127,65 +115,5 @@ mod tests {
             .evaluate(&q, &graph)
             .expect("evaluate");
         assert_eq!(result.nnz, 0, "C has no outgoing p edges");
-    }
-
-    #[test]
-    fn optimizers_preserve_results() {
-        let graph = build_graph(&[
-            ("A", "B", "p"),
-            ("B", "C", "p"),
-            ("B", "C", "q"),
-            ("A", "D", "q"),
-        ]);
-        let queries = [
-            (
-                RpqQuery {
-                    subject: Endpoint::Named("A".into()),
-                    path: PathExpr::Sequence(
-                        Box::new(PathExpr::Label("p".into())),
-                        Box::new(PathExpr::Label("q".into())),
-                    ),
-                    object: Endpoint::Variable("y".into()),
-                },
-                1,
-            ),
-            (
-                RpqQuery {
-                    subject: Endpoint::Named("A".into()),
-                    path: PathExpr::ZeroOrMore(Box::new(PathExpr::Label("p".into()))),
-                    object: Endpoint::Variable("y".into()),
-                },
-                3,
-            ),
-            (
-                RpqQuery {
-                    subject: Endpoint::Variable("x".into()),
-                    path: PathExpr::ZeroOrMore(Box::new(PathExpr::Label("p".into()))),
-                    object: Endpoint::Named("C".into()),
-                },
-                3,
-            ),
-        ];
-
-        for optimizer in [
-            OptimizationStrategy::MetaAc,
-            OptimizationStrategy::Mnc,
-            OptimizationStrategy::Hybrid,
-            OptimizationStrategy::PangHybrid,
-            OptimizationStrategy::Sampling,
-        ] {
-            let evaluator = RpqMatrixEvaluator::optimized(optimizer);
-            for (query, expected) in &queries {
-                for _ in 0..2 {
-                    let result = evaluator
-                        .evaluate(query, &graph)
-                        .expect("optimized evaluation");
-                    assert_eq!(
-                        result.nnz, *expected,
-                        "optimizer={optimizer:?}, query={query:?}"
-                    );
-                }
-            }
-        }
     }
 }

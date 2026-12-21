@@ -3,7 +3,7 @@ use std::ptr::null_mut;
 use egg::{Id, RecExpr};
 
 use super::plan::{LabelMeta, RpqPlan};
-use crate::graph::{GraphDecomposition, MatrixStorage};
+use crate::graph::{GraphDecomposition, GraphblasMatrix, MatrixStorage};
 use crate::grb_ok;
 use crate::lagraph_sys::*;
 use crate::rpq::{Endpoint, PathExpr, RpqError, RpqQuery};
@@ -55,8 +55,7 @@ fn to_expr_aux<G: GraphDecomposition>(
 
         PathExpr::OneOrMore(inner) => {
             let e = to_expr_aux(inner, expr, graph)?;
-            let s = expr.add(RpqPlan::Star([e]));
-            Ok(expr.add(RpqPlan::Seq([e, s])))
+            Ok(expr.add(RpqPlan::Plus([e])))
         }
 
         PathExpr::ZeroOrOne(_) => Err(RpqError::UnsupportedPath(
@@ -104,16 +103,32 @@ pub fn materialize_with_storage<G: GraphDecomposition>(
     expr: &RecExpr<RpqPlan>,
     graph: &G,
     storage: MatrixStorage,
-) -> Result<(Vec<RPQMatrixPlan>, Vec<GrB_Matrix>), RpqError> {
+) -> Result<(Vec<RPQMatrixPlan>, Vec<GraphblasMatrix>), RpqError> {
+    use RPQMatrixOp::*;
+
     let null_plan = RPQMatrixPlan {
-        op: RPQMatrixOp::RPQ_MATRIX_OP_LABEL,
+        op: RPQ_MATRIX_OP_LABEL,
         lhs: null_mut(),
         rhs: null_mut(),
         mat: null_mut(),
         res_mat: null_mut(),
+        has_implicit_identity: false,
     };
+    // Allocate once: child pointers refer to elements of this vector.
     let mut plans = vec![null_plan; expr.len()];
-    let mut owned_matrices: Vec<GrB_Matrix> = Vec::new();
+    let base = plans.as_mut_ptr();
+    let unary = |op, child: Id| RPQMatrixPlan {
+        op,
+        rhs: unsafe { base.add(usize::from(child)) },
+        ..null_plan
+    };
+    let binary = |op, l: Id, r: Id| RPQMatrixPlan {
+        op,
+        lhs: unsafe { base.add(usize::from(l)) },
+        rhs: unsafe { base.add(usize::from(r)) },
+        ..null_plan
+    };
+    let mut owned_matrices: Vec<GraphblasMatrix> = Vec::new();
     let n = graph.num_nodes() as GrB_Index;
 
     for (id, node) in expr.as_ref().iter().enumerate() {
@@ -121,13 +136,7 @@ pub fn materialize_with_storage<G: GraphDecomposition>(
             RpqPlan::Label(label) => {
                 let lg = graph.get_graph_with_storage(&label.name, storage)?;
                 let mat = unsafe { (*lg.inner).A };
-                RPQMatrixPlan {
-                    op: RPQMatrixOp::RPQ_MATRIX_OP_LABEL,
-                    lhs: null_mut(),
-                    rhs: null_mut(),
-                    mat,
-                    res_mat: null_mut(),
-                }
+                RPQMatrixPlan { mat, ..null_plan }
             }
 
             RpqPlan::NamedVertex(name) => {
@@ -145,55 +154,16 @@ pub fn materialize_with_storage<G: GraphDecomposition>(
                         GrB_Info::GrB_INVALID_VALUE,
                     )));
                 }
-                owned_matrices.push(mat);
-                RPQMatrixPlan {
-                    op: RPQMatrixOp::RPQ_MATRIX_OP_LABEL,
-                    lhs: null_mut(),
-                    rhs: null_mut(),
-                    mat,
-                    res_mat: null_mut(),
-                }
+                owned_matrices.push(GraphblasMatrix::from_raw(mat));
+                RPQMatrixPlan { mat, ..null_plan }
             }
 
-            RpqPlan::Seq([l, r]) => RPQMatrixPlan {
-                op: RPQMatrixOp::RPQ_MATRIX_OP_CONCAT,
-                lhs: unsafe { plans.as_mut_ptr().add(usize::from(*l)) },
-                rhs: unsafe { plans.as_mut_ptr().add(usize::from(*r)) },
-                mat: null_mut(),
-                res_mat: null_mut(),
-            },
-
-            RpqPlan::Alt([l, r]) => RPQMatrixPlan {
-                op: RPQMatrixOp::RPQ_MATRIX_OP_LOR,
-                lhs: unsafe { plans.as_mut_ptr().add(usize::from(*l)) },
-                rhs: unsafe { plans.as_mut_ptr().add(usize::from(*r)) },
-                mat: null_mut(),
-                res_mat: null_mut(),
-            },
-
-            RpqPlan::Star([i]) => RPQMatrixPlan {
-                op: RPQMatrixOp::RPQ_MATRIX_OP_KLEENE,
-                lhs: null_mut(),
-                rhs: unsafe { plans.as_mut_ptr().add(usize::from(*i)) },
-                mat: null_mut(),
-                res_mat: null_mut(),
-            },
-
-            RpqPlan::LStar([l, r]) => RPQMatrixPlan {
-                op: RPQMatrixOp::RPQ_MATRIX_OP_KLEENE_L,
-                lhs: unsafe { plans.as_mut_ptr().add(usize::from(*l)) },
-                rhs: unsafe { plans.as_mut_ptr().add(usize::from(*r)) },
-                mat: null_mut(),
-                res_mat: null_mut(),
-            },
-
-            RpqPlan::RStar([l, r]) => RPQMatrixPlan {
-                op: RPQMatrixOp::RPQ_MATRIX_OP_KLEENE_R,
-                lhs: unsafe { plans.as_mut_ptr().add(usize::from(*l)) },
-                rhs: unsafe { plans.as_mut_ptr().add(usize::from(*r)) },
-                mat: null_mut(),
-                res_mat: null_mut(),
-            },
+            RpqPlan::Star([child]) => unary(RPQ_MATRIX_OP_KLEENE, *child),
+            RpqPlan::Plus([child]) => unary(RPQ_MATRIX_OP_KLEENE_PLUS, *child),
+            RpqPlan::Seq([l, r]) => binary(RPQ_MATRIX_OP_CONCAT, *l, *r),
+            RpqPlan::Alt([l, r]) => binary(RPQ_MATRIX_OP_LOR, *l, *r),
+            RpqPlan::LStar([l, r]) => binary(RPQ_MATRIX_OP_KLEENE_L, *l, *r),
+            RpqPlan::RStar([l, r]) => binary(RPQ_MATRIX_OP_KLEENE_R, *l, *r),
         };
     }
 
@@ -204,6 +174,118 @@ pub fn materialize_with_storage<G: GraphDecomposition>(
 mod tests {
     use super::*;
     use crate::utils::build_graph;
+
+    #[test]
+    fn missing_second_vertex_returns_vertex_not_found() {
+        let graph = build_graph(&[("a", "b", "p")]);
+        let query = RpqQuery {
+            subject: Endpoint::Named("a".into()),
+            path: PathExpr::Label("p".into()),
+            object: Endpoint::Named("missing".into()),
+        };
+        let expr = query_to_expr(&query, &graph).unwrap();
+        assert!(matches!(
+            materialize_with_storage(&expr, &graph, MatrixStorage::Csr),
+            Err(RpqError::VertexNotFound(name)) if name == "missing"
+        ));
+    }
+
+    #[test]
+    fn one_or_more_keeps_a_native_plus_node() {
+        let graph = build_graph(&[("a", "b", "p")]);
+        let query = RpqQuery {
+            subject: Endpoint::Variable("x".into()),
+            path: PathExpr::OneOrMore(Box::new(PathExpr::Label("p".into()))),
+            object: Endpoint::Variable("y".into()),
+        };
+        let expr = query_to_expr(&query, &graph).unwrap();
+        assert_eq!(expr.len(), 2);
+        assert!(matches!(expr.as_ref()[1], RpqPlan::Plus([child]) if child == Id::from(0)));
+        let (plans, selectors) =
+            materialize_with_storage(&expr, &graph, MatrixStorage::Csr).unwrap();
+        assert!(selectors.is_empty());
+        assert_eq!(plans[1].op, RPQMatrixOp::RPQ_MATRIX_OP_KLEENE_PLUS);
+        assert!(plans[1].lhs.is_null());
+        assert_eq!(plans[1].rhs.cast_const(), plans.as_ptr());
+    }
+
+    #[test]
+    fn deferred_identity_preserves_pairs_for_plain_and_fused_products() {
+        use super::super::result::PreparedRpqMatrix;
+        use crate::eval::PreparedEvaluator;
+
+        // A has a cycle, B a loop. Vertex w is isolated for both labels.
+        let graph = build_graph(&[
+            ("u", "v", "a"),
+            ("v", "u", "a"),
+            ("v", "z", "b"),
+            ("z", "z", "b"),
+            ("w", "w", "unused"),
+        ]);
+        for storage in [MatrixStorage::Csr, MatrixStorage::Csc] {
+            for product in ["plain", "left", "right"] {
+                for bound in [false, true] {
+                    let mut expr = RecExpr::default();
+                    let a = expr.add(RpqPlan::Label(label_meta("a", &graph).unwrap()));
+                    let b = expr.add(RpqPlan::Label(label_meta("b", &graph).unwrap()));
+                    let a_star = expr.add(RpqPlan::Star([a]));
+                    let b_star = expr.add(RpqPlan::Star([b]));
+                    let root = expr.add(match product {
+                        "left" => RpqPlan::LStar([a, b_star]),
+                        "right" => RpqPlan::RStar([a_star, b]),
+                        _ => RpqPlan::Seq([a_star, b_star]),
+                    });
+                    if bound {
+                        let z = expr.add(RpqPlan::NamedVertex("z".into()));
+                        expr.add(RpqPlan::Seq([root, z]));
+                    }
+                    let (plans, owned_matrices) =
+                        materialize_with_storage(&expr, &graph, storage).unwrap();
+                    assert_eq!(plans.len(), expr.len());
+                    assert_eq!(
+                        plans[usize::from(a_star)].op,
+                        RPQMatrixOp::RPQ_MATRIX_OP_KLEENE
+                    );
+                    assert_eq!(
+                        plans[usize::from(b_star)].op,
+                        RPQMatrixOp::RPQ_MATRIX_OP_KLEENE
+                    );
+                    let mut prepared = PreparedRpqMatrix {
+                        plans,
+                        _owned_matrices: owned_matrices,
+                        storage,
+                    };
+                    for _ in 0..2 {
+                        let result = prepared.execute().unwrap();
+                        for x in ["u", "v", "z", "w"] {
+                            for y in ["u", "v", "z", "w"] {
+                                let expected = (x == y || (matches!(x, "u" | "v") && y != "w"))
+                                    && (!bound || y == "z");
+                                let mut present = false;
+                                let info = unsafe {
+                                    GrB_Matrix_extractElement_BOOL(
+                                        &mut present,
+                                        result.matrix.inner,
+                                        graph.get_node_id(x).unwrap() as GrB_Index,
+                                        graph.get_node_id(y).unwrap() as GrB_Index,
+                                    )
+                                };
+                                assert!(matches!(
+                                    info,
+                                    GrB_Info::GrB_SUCCESS | GrB_Info::GrB_NO_VALUE
+                                ));
+                                assert_eq!(
+                                    present && info == GrB_Info::GrB_SUCCESS,
+                                    expected,
+                                    "{product} bound={bound} ({x},{y})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn labels_without_metadata_use_actual_nonempty_rows_and_columns() {
