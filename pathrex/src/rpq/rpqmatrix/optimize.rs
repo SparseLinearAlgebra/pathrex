@@ -201,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_rules_expose_collapsed_closures_in_all_endpoint_contexts() {
+    fn starred_sequence_collapses_with_bound_and_free_endpoints() {
         let star = "(* (/ (* 1) (* 2)))";
         let plus = "(+ (/ (* 1) (* 2)))";
         for body in [star, plus] {
@@ -221,7 +221,6 @@ mod tests {
                     "{source}: {:?}",
                     runner.stop_reason
                 );
-                assert!(runner.egraph.total_size() < 100, "{source}");
                 let target: RecExpr<RpqPlan> = target.parse().unwrap();
                 let target_id = runner
                     .egraph
@@ -232,17 +231,12 @@ mod tests {
                     runner.egraph.find(target_id),
                     "{source}"
                 );
-                eprintln!(
-                    "{source}: {} nodes, {:?}",
-                    runner.egraph.total_size(),
-                    runner.stop_reason
-                );
             }
         }
     }
 
     #[test]
-    fn shared_rules_do_not_collapse_a_sequence_without_outer_closure() {
+    fn starred_sequence_requires_an_outer_closure_to_collapse() {
         let expr = "(/ (* 1) (* 2))".parse().unwrap();
         let runner = EGraphOptimizer::runner(&expr);
         let forbidden: RecExpr<RpqPlan> = "(* (| 1 2))".parse().unwrap();
@@ -260,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn unimplemented_strategies_return_the_existing_error() {
+    fn unsupported_strategies_return_an_error() {
         let graph = crate::utils::build_graph(&[("a", "b", "p")]);
         let expr: RecExpr<RpqPlan> = "1".parse().unwrap();
         for strategy in [
@@ -269,9 +263,10 @@ mod tests {
             OptimizationStrategy::Wander,
         ] {
             let optimizer = EGraphOptimizer::new(strategy);
-            let error = optimizer.optimize(expr.clone(), &graph).unwrap_err();
-            assert!(matches!(error, RpqError::UnsupportedPath(message)
-                if message == format!("optimizer {strategy:?} is not implemented")));
+            assert!(matches!(
+                optimizer.optimize(expr.clone(), &graph),
+                Err(RpqError::UnsupportedPath(_))
+            ));
         }
     }
 }

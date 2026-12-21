@@ -176,7 +176,7 @@ mod tests {
     use crate::utils::build_graph;
 
     #[test]
-    fn missing_second_vertex_drops_first_selector() {
+    fn missing_second_vertex_returns_vertex_not_found() {
         let graph = build_graph(&[("a", "b", "p")]);
         let query = RpqQuery {
             subject: Endpoint::Named("a".into()),

@@ -31,8 +31,6 @@ pub enum Commands {
     Query(QueryArgs),
     /// Benchmark RPQ evaluators
     Bench(BenchArgs),
-    /// Select and print RPQMatrix plans without executing queries
-    Explain(QueryArgs),
 }
 
 /// Arguments shared by both subcommands.
@@ -354,55 +352,33 @@ mod tests {
     }
 
     #[test]
-    fn only_remaining_optimizer_names_are_supported() {
+    fn bench_parses_rpqmatrix_optimizer() {
+        let parse = |name| {
+            Cli::try_parse_from([
+                "pathrex",
+                "bench",
+                "-g",
+                "graph",
+                "-q",
+                "queries",
+                "-a",
+                "rpqmatrix",
+                "--rpqmatrix-optimizer",
+                name,
+            ])
+        };
         for (name, expected) in [
             ("pang-hybrid", RpqMatrixOptimizer::PangHybrid),
             ("none", RpqMatrixOptimizer::None),
         ] {
-            let cli = Cli::parse_from([
-                "pathrex",
-                "bench",
-                "--graph",
-                "graph",
-                "--queries",
-                "queries",
-                "--algo",
-                "rpqmatrix",
-                "--rpqmatrix-optimizer",
-                name,
-            ]);
-            let Commands::Bench(args) = cli.command else {
+            let Commands::Bench(args) = parse(name).unwrap().command else {
                 panic!("expected bench command")
             };
             assert_eq!(args.common.rpqmatrix_optimizer, expected);
         }
-        for name in [
-            "join",
-            "metaac",
-            "mnc",
-            "hybrid",
-            "sampling",
-            "rpq-static",
-            "row-sampling",
-            "hybrid-static-star",
-            "hybrid-sampled-star",
-            "sampling-hybrid",
-        ] {
-            assert!(
-                Cli::try_parse_from([
-                    "pathrex",
-                    "bench",
-                    "--graph",
-                    "graph",
-                    "--queries",
-                    "queries",
-                    "--algo",
-                    "rpqmatrix",
-                    "--rpqmatrix-optimizer",
-                    name,
-                ])
-                .is_err()
-            );
-        }
+        assert_eq!(
+            parse("unknown").unwrap_err().kind(),
+            clap::error::ErrorKind::InvalidValue
+        );
     }
 }

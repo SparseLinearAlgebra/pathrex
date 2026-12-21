@@ -515,7 +515,7 @@ mod tests {
     }
 
     #[test]
-    fn a_star_times_b_keeps_b_even_when_core_product_vanishes() {
+    fn star_product_preserves_the_selector_diagonal() {
         let model = PangHybridCostFn::new(100_000_000.0);
         let a = model.relation(core(2.0, 2.0, 2.0, None), true, 0.0);
         let b = model.vertex();
@@ -612,7 +612,7 @@ mod tests {
     }
 
     #[test]
-    fn physical_work_still_sees_full_materialized_matrices() {
+    fn product_work_estimate_includes_implicit_identity() {
         let model = PangHybridCostFn::new(100.0);
         let a = model.relation(CoreEstimate::default(), true, 0.0);
         let b = model.vertex();

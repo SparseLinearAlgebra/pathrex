@@ -375,8 +375,9 @@ former `rpqmatrix.rs` file. Its pipeline is:
    selected expression into a flat `Vec<RPQMatrixPlan>`, borrowing graph matrices
    and creating owned endpoint-selector matrices.
 5. [`PreparedRpqMatrix::execute`](pathrex/src/rpq/rpqmatrix/result.rs) calls
-   `LAGraph_RPQMatrix`, duplicates the result matrix and releases temporary plan
-   results. It can be called repeatedly without rerunning optimization.
+   `LAGraph_RPQMatrix`, takes ownership of computed results and releases
+   temporary plan matrices. It copies a borrowed label or selector when it
+   is the root. The prepared plan can be reused without rerunning optimization.
 
 **Fixed endpoints are supported and filter the result.** For a path relation
 `R`, a named vertex `v` is represented by a diagonal selector `D_v` with a
@@ -401,16 +402,12 @@ relation matrix and its pair count `nnz`. Its `ResultCount` implementation
 reports the number of distinct reachable targets (nonempty columns), not the
 pair count.
 
-The implemented CLI strategies are `none` and `pang-hybrid`. `RandomOpt`,
-`Simple`, and `Wander` remain unsupported internal enum variants. The old
-`join`, `metaac`, `mnc`, `hybrid`, and `sampling` models and their count-vector
-and induced-subgraph helpers have been removed. The selected plan executes
-on the full graph.
+The CLI supports `none` and `pang-hybrid`. The public Rust enum also retains
+`RandomOpt`, `Simple`, and `Wander`, which return an unsupported-strategy error.
+The selected plan executes on the full graph.
 
-Fixed-object and fixed-subject/object behavior is covered by
-[`pathrex/tests/rpqmatrix_tests.rs`](pathrex/tests/rpqmatrix_tests.rs);
-[`eval.rs`](pathrex/src/rpq/rpqmatrix/eval.rs) also tests optimized fixed-endpoint
-queries.
+[`pathrex/tests/rpqmatrix_tests.rs`](pathrex/tests/rpqmatrix_tests.rs) checks
+fixed endpoints and runs the three Matrix Market query sets with both strategies.
 
 ### CLI dispatch (`pathrex/src/cli/dispatch.rs`)
 
@@ -497,7 +494,7 @@ Focused regression checks for fixed endpoints:
 
 ```bash
 cargo test -p pathrex --features bench --test rpqmatrix_tests test_bound
-cargo test -p pathrex --features bench optimizers_preserve_results
+cargo test -p pathrex --features bench --test rpqmatrix_tests pang_hybrid_preserves_fixed_endpoints
 ```
 
 Use `--locked` when reproducing a previously resolved build.
