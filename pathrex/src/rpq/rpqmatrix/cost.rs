@@ -556,7 +556,7 @@ mod tests {
     }
 
     #[test]
-    fn unary_closures_preserve_cycle_diagonals_and_nullable_inputs() {
+    fn unary_closures_preserve_cycle_diagonals_and_implicit_identity() {
         let mut model = PangHybridCostFn::new(100.0);
         let cycle = model.relation(core(4.0, 2.0, 2.0, Some(2.0)), false, 0.0);
         let plus = model.cost(&RpqPlan::Plus([Id::from(0)]), |_| cycle.clone());

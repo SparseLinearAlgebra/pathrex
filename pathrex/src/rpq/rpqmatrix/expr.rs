@@ -112,7 +112,7 @@ pub fn materialize_with_storage<G: GraphDecomposition>(
         rhs: null_mut(),
         mat: null_mut(),
         res_mat: null_mut(),
-        nullable: false,
+        has_implicit_identity: false,
     };
     // Allocate once: child pointers refer to elements of this vector.
     let mut plans = vec![null_plan; expr.len()];

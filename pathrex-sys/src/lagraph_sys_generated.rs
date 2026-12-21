@@ -323,7 +323,7 @@ pub struct RPQMatrixPlan {
     pub rhs: *mut RPQMatrixPlan,
     pub mat: GrB_Matrix,
     pub res_mat: GrB_Matrix,
-    pub nullable: bool,
+    pub has_implicit_identity: bool,
 }
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
